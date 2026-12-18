@@ -5,6 +5,7 @@ const FORWARDED_RESPONSE_ACTIONS = new Set([
     'GET_ACTIVE_RUN_STATE',
     'GET_CONTEXT_WINDOW',
     'GET_MENTION_TABS',
+    'CHECK_PAGE_CONTEXT',
     'MCP_TEST_CONNECTION',
     'MCP_LIST_TOOLS',
     'GET_PROVIDER_MODELS',
@@ -22,27 +23,14 @@ function getMessageTargetTabId(state) {
         : state.getCurrentTabId();
 }
 
-function shouldRouteToHostTab(payload) {
-    if (!payload || typeof payload !== 'object') return false;
-    if (HOST_ROUTED_ACTIONS.has(payload.action)) return true;
-    return payload.action === 'SEND_PROMPT' && payload.enableBrowserControl === true;
-}
-
-function shouldRequirePageContextRoute(payload) {
-    if (!payload || typeof payload !== 'object') return false;
-    if (payload.action === 'TOGGLE_BROWSER_CONTROL') return true;
-    return payload.action === 'SEND_PROMPT' && payload.enableBrowserControl === true;
-}
-
 function attachCurrentTabContext(state, payload) {
     if (!payload || typeof payload !== 'object' || payload.sidePanelTabId != null) {
         return payload;
     }
 
-    const tabId =
-        shouldRouteToHostTab(payload) && !shouldRequirePageContextRoute(payload)
-            ? getMessageTargetTabId(state)
-            : state.getCurrentTabId();
+    const tabId = HOST_ROUTED_ACTIONS.has(payload.action)
+        ? getMessageTargetTabId(state)
+        : state.getCurrentTabId();
     if (!Number.isInteger(tabId) || tabId <= 0) {
         return payload;
     }
@@ -57,16 +45,28 @@ function postBackgroundRequestError(bridge, payload, error) {
     bridge.postBackgroundMessage({
         action: 'BACKGROUND_REQUEST_ERROR',
         requestAction: payload?.action || null,
+        ...(payload?.requestId && { requestId: payload.requestId }),
         error: getErrorMessage(error),
     });
 }
 
-function postBrowserControlToggleResult(bridge, payload, response = {}) {
+// Two enables can straddle a stop. Only the most recent click may change
+// the switch, even when the earlier request fails after the new one succeeds.
+async function forwardBrowserControlToggle(bridge, payload) {
+    bridge.pendingControlToggle = payload;
+    let response;
+    try {
+        response = await chrome.runtime.sendMessage(payload);
+    } catch (error) {
+        response = { status: 'error', error: getErrorMessage(error) };
+    }
+    if (bridge.pendingControlToggle !== payload) return;
+    bridge.pendingControlToggle = null;
     bridge.postBackgroundMessage({
         action: 'BROWSER_CONTROL_TOGGLE_RESULT',
         enabled: payload.enabled === true,
-        status: response.status || 'processed',
-        error: response.error || null,
+        status: response?.status || 'error',
+        error: response?.error || null,
     });
 }
 
@@ -91,6 +91,9 @@ export function isMessageForCurrentTab(state, message) {
 
 export function forwardToBackground(bridge, payload) {
     const scopedPayload = attachCurrentTabContext(bridge.state, payload);
+    if (scopedPayload?.action === 'TOGGLE_BROWSER_CONTROL') {
+        return forwardBrowserControlToggle(bridge, scopedPayload);
+    }
     if (scopedPayload?.action === 'SEND_PROMPT') {
         console.info('[Gemini Nexus] Forwarding SEND_PROMPT to background', {
             sessionId: scopedPayload.sessionId || null,
@@ -103,10 +106,6 @@ export function forwardToBackground(bridge, payload) {
     chrome.runtime
         .sendMessage(scopedPayload)
         .then((response) => {
-            if (response && scopedPayload.action === 'TOGGLE_BROWSER_CONTROL') {
-                postBrowserControlToggleResult(bridge, scopedPayload, response);
-                return;
-            }
             if (scopedPayload.action === 'TOGGLE_DEBUG_TOOLS') {
                 postDebugToolsResult(bridge, response || {});
                 return;
@@ -116,7 +115,11 @@ export function forwardToBackground(bridge, payload) {
                 return;
             }
             if (response && FORWARDED_RESPONSE_ACTIONS.has(scopedPayload.action)) {
-                bridge.postBackgroundMessage(response);
+                bridge.postBackgroundMessage(
+                    scopedPayload.action === 'FETCH_IMAGE' && scopedPayload.requestId
+                        ? { ...response, requestId: scopedPayload.requestId }
+                        : response
+                );
             }
         })
         .catch((error) => {
@@ -125,13 +128,6 @@ export function forwardToBackground(bridge, payload) {
                 scopedPayload?.action,
                 error
             );
-            if (scopedPayload?.action === 'TOGGLE_BROWSER_CONTROL') {
-                postBrowserControlToggleResult(bridge, scopedPayload, {
-                    status: 'error',
-                    error: error?.message || String(error),
-                });
-                return;
-            }
             if (scopedPayload?.action === 'TOGGLE_DEBUG_TOOLS') {
                 postDebugToolsResult(bridge, {
                     status: 'error',

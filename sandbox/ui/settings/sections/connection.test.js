@@ -34,6 +34,42 @@ function createConnectionSectionHarness() {
 }
 
 describe('ConnectionSection MCP tool cache', () => {
+    it('keeps the selected server and other working options when a saved entry is malformed', () => {
+        const { section } = createConnectionSectionHarness();
+        const select = document.createElement('select');
+        section.elements.mcpServerSelect = select;
+        const working = {
+            id: 'chosen',
+            name: 'Docs',
+            url: 'https://docs.test/mcp',
+            enabled: false,
+        };
+        const stored = [null, { name: 5 }, { id: 'first', name: 'Other' }, working, { url: {} }];
+        section.setData({ mcpServers: stored, mcpActiveServerId: 'chosen' });
+        expect([...select.options].map((option) => option.textContent)).toEqual(['Other', 'Docs']);
+        expect(select.value).toBe('chosen');
+        expect(section._getActiveServer()).toMatchObject(working);
+        expect(stored).toHaveLength(5);
+    });
+
+    it('uses the configured legacy endpoint if no stored server is usable', () => {
+        const { section } = createConnectionSectionHarness();
+        section.setData({
+            mcpServers: [null],
+            mcpServerUrl: 'https://docs.test/sse',
+            mcpTransport: 'sse',
+        });
+        expect(section._getActiveServer()).toMatchObject({
+            url: 'https://docs.test/sse',
+            transport: 'sse',
+        });
+        section.setData({ mcpServers: [false], mcpServerUrl: 123, mcpTransport: {} });
+        expect(section._getActiveServer()).toMatchObject({
+            url: expect.any(String),
+            transport: 'streamable-http',
+        });
+    });
+
     it('creates readable unique MCP server ids', () => {
         const id = createMcpServerId();
 
@@ -103,18 +139,21 @@ describe('ConnectionSection provider visibility', () => {
             dedicatedApiModel: document.createElement('input'),
             dedicatedApiRefreshModels: document.createElement('button'),
             dedicatedApiModelListStatus: document.createElement('div'),
+            dedicatedApiThinkingLevel: document.createElement('select'),
             dedicatedApiWebSearchRow: document.createElement('div'),
             dedicatedApiWebSearch: document.createElement('input'),
             dedicatedApiProviderRoutingRow: document.createElement('div'),
             dedicatedApiProviderRouting: document.createElement('textarea'),
         };
+        section.elements.dedicatedApiThinkingLevel.innerHTML =
+            '<option value="low">Low</option><option value="high">High</option>';
 
         section.updateVisibility('deepseek');
 
         expect(section.elements.dedicatedApiFields.hidden).toBe(false);
         expect(section.elements.dedicatedApiKey.value).toBe('deepseek-key');
         expect(section.elements.dedicatedApiModel.value).toBe('deepseek-v4-pro');
-        expect(section.dedicatedApiProviders.deepseek.thinkingLevel).toBe('high');
+        expect(section.elements.dedicatedApiThinkingLevel.value).toBe('high');
         expect(section.elements.dedicatedApiRefreshModels.hidden).toBe(false);
         expect(section.elements.dedicatedApiWebSearchRow.hidden).toBe(true);
         expect(section.elements.dedicatedApiProviderRoutingRow.hidden).toBe(true);
@@ -143,92 +182,20 @@ describe('ConnectionSection provider visibility', () => {
             dedicatedApiModel: document.createElement('input'),
             dedicatedApiRefreshModels: document.createElement('button'),
             dedicatedApiModelListStatus: document.createElement('div'),
+            dedicatedApiThinkingLevel: document.createElement('select'),
             dedicatedApiWebSearchRow: document.createElement('div'),
             dedicatedApiWebSearch: document.createElement('input'),
             dedicatedApiProviderRoutingRow: document.createElement('div'),
             dedicatedApiProviderRouting: document.createElement('textarea'),
         };
+        section.elements.dedicatedApiThinkingLevel.innerHTML =
+            '<option value="low">Low</option><option value="medium">Medium</option>';
 
         section.updateVisibility('openrouter');
 
         expect(section.elements.dedicatedApiProviderRoutingRow.hidden).toBe(false);
         expect(section.elements.dedicatedApiRefreshModels.hidden).toBe(false);
         expect(section.elements.dedicatedApiProviderRouting.value).toBe('{"order":["openai"]}');
-    });
-
-    it('shows fetched dedicated provider models as selectable additions', () => {
-        const section = Object.create(ConnectionSection.prototype);
-        section.activeProvider = 'openrouter';
-        const modelInput = document.createElement('input');
-        modelInput.value = 'existing-model';
-        const picker = document.createElement('div');
-        picker.hidden = true;
-        section.elements = {
-            dedicatedApiModel: modelInput,
-            dedicatedApiRefreshModels: document.createElement('button'),
-            dedicatedApiModelListStatus: document.createElement('div'),
-            dedicatedApiModelPicker: picker,
-        };
-
-        section.setProviderModelList('openrouter', [
-            'existing-model',
-            'openai/gpt-5.2',
-            'anthropic/claude',
-        ]);
-
-        expect(modelInput.value).toBe('existing-model');
-        expect(picker.hidden).toBe(false);
-        const rows = [...picker.querySelectorAll('.settings-model-picker-row')];
-        expect(rows).toHaveLength(2);
-        expect(rows.map((row) => row.querySelector('span').textContent)).toEqual([
-            'openai/gpt-5.2',
-            'anthropic/claude',
-        ]);
-
-        rows[0].querySelector('input').checked = true;
-        picker.querySelector('.settings-model-picker-add').click();
-
-        expect(modelInput.value).toBe('existing-model, openai/gpt-5.2');
-        expect(picker.hidden).toBe(true);
-    });
-
-    it('shows fetched Official and OpenAI models as selectable additions', () => {
-        const section = Object.create(ConnectionSection.prototype);
-        const officialModel = document.createElement('input');
-        officialModel.value = 'gemini-4-argon';
-        const openaiModel = document.createElement('input');
-        openaiModel.value = 'gpt-6-astra';
-        section.elements = {
-            officialModel,
-            officialRefreshModels: document.createElement('button'),
-            officialModelListStatus: document.createElement('div'),
-            officialModelPicker: document.createElement('div'),
-            openaiModel,
-            openaiRefreshModels: document.createElement('button'),
-            openaiModelListStatus: document.createElement('div'),
-            openaiModelPicker: document.createElement('div'),
-        };
-
-        section.setProviderModelList('official', ['gemini-4-argon', 'gemini-3.8-flash']);
-        section.setProviderModelList('openai', ['gpt-6-astra', 'gpt-6-mini']);
-
-        expect(officialModel.value).toBe('gemini-4-argon');
-        expect(openaiModel.value).toBe('gpt-6-astra');
-
-        const officialRow = section.elements.officialModelPicker.querySelector(
-            '.settings-model-picker-row input'
-        );
-        officialRow.checked = true;
-        section.elements.officialModelPicker.querySelector('.settings-model-picker-add').click();
-
-        const openaiRow = section.elements.openaiModelPicker.querySelector(
-            '.settings-model-picker-row input'
-        );
-        openaiRow.checked = true;
-        section.elements.openaiModelPicker.querySelector('.settings-model-picker-add').click();
-
-        expect(officialModel.value).toBe('gemini-4-argon, gemini-3.8-flash');
-        expect(openaiModel.value).toBe('gpt-6-astra, gpt-6-mini');
     });
 
     it('restores and reads the Gemini Web temporary chat checkbox', () => {

@@ -1,15 +1,24 @@
 import { MessageHandler } from './message_handler.js';
 import { SessionFlowController } from './session_flow.js';
 import { PromptController } from './prompt.js';
-import { t } from '../core/i18n.js';
+import { t, formatT } from '../core/i18n.js';
+import { createPrefixedId } from '../../shared/utils/index.js';
 import { saveSessionsToStorage, sendToBackground } from '../../shared/messaging/index.js';
 import {
     DEFAULT_PROVIDER,
     DEFAULT_SIDE_PANEL_SCOPE,
     DEFAULT_STORED_GEMINI_MODEL,
 } from '../../shared/config/constants.js';
+import {
+    getNextWebThinkingLevel,
+    normalizeWebThinkingLevelForModel,
+    supportsWebThinking,
+} from '../../shared/models/web_thinking.js';
 import { isDedicatedApiProvider } from '../../shared/settings/dedicated_providers.js';
-import { formatLiveArtifactFollowupPrompt } from '../core/live_artifacts.js';
+import {
+    formatLiveArtifactFollowupPrompt,
+    getLiveArtifactLanguage,
+} from '../core/live_artifacts.js';
 import { buildSessionStorageReport } from '../core/session_storage_report.js';
 import {
     getComposerDraftKey,
@@ -18,24 +27,31 @@ import {
     normalizeComposerDraftMap,
 } from '../../shared/text/composer_draft.js';
 
+const AUTO_RESTORE_WINDOW_MS = 10 * 60 * 1000;
+
+function shouldRestoreSession(session, behavior) {
+    if (!session || behavior === 'new') return false;
+    return behavior === 'restore' || Date.now() - session.timestamp < AUTO_RESTORE_WINDOW_MS;
+}
+
 export class AppController {
     constructor(sessionManager, uiController, imageManager) {
         this.sessionManager = sessionManager;
         this.ui = uiController;
         this.imageManager = imageManager;
 
-        this.captureMode = 'snip';
         this.isGenerating = false;
         this.generatingSessionId = null;
         // Session id carried by an outstanding service-worker run probe.
         this._workerProbeSessionId = undefined;
+        this.pageContextActive = false;
         this.browserControlActive = false;
         this.debugToolsActive = false;
+        this.browserControlEnablePending = false;
+        this.browserControlHasTarget = false;
         this.liveArtifactsEnabled = false;
         this.sidePanelScope = DEFAULT_SIDE_PANEL_SCOPE;
         this.currentTabId = null;
-        this.currentTabUrl = '';
-        this.currentTabTitle = '';
         this.boundSessionId = null;
         this.hostIsTab = false;
         this.sessionsRestored = false;
@@ -191,7 +207,29 @@ export class AppController {
     }
 
     setCaptureMode(mode) {
-        this.captureMode = mode;
+        const requestId = createPrefixedId('capture');
+        this.imageManager.draft.capture = { requestId, mode };
+        return requestId;
+    }
+
+    requestSelection() {
+        const requestId = createPrefixedId('selection');
+        this.imageManager.draft.selectionId = requestId;
+        sendToBackground({ action: 'GET_ACTIVE_SELECTION', requestId });
+    }
+
+    togglePageContext() {
+        this.pageContextActive = !this.pageContextActive;
+        this.ui.chat.togglePageContext(this.pageContextActive);
+
+        if (this.pageContextActive) {
+            this._checkPageContent();
+        }
+    }
+
+    _checkPageContent() {
+        this.ui.updateStatus(t('readingPage'));
+        sendToBackground({ action: 'CHECK_PAGE_CONTEXT' });
     }
 
     handleRequestMentionTabs() {
@@ -204,13 +242,8 @@ export class AppController {
         this.ui.chat.toggleLiveArtifacts?.(this.liveArtifactsEnabled);
     }
 
-    getUiLanguage() {
-        const lang = document.documentElement.lang || '';
-        return lang.toLowerCase().startsWith('en') ? 'en' : 'zh';
-    }
-
     async handleLiveArtifactFollowUp(payload) {
-        const prompt = formatLiveArtifactFollowupPrompt(payload, this.getUiLanguage());
+        const prompt = formatLiveArtifactFollowupPrompt(payload, getLiveArtifactLanguage());
         if (!prompt) return false;
 
         await this.prompt.sendText(prompt);
@@ -219,6 +252,10 @@ export class AppController {
 
     setBrowserControlActiveState(active) {
         this.browserControlActive = active === true;
+        if (!this.browserControlActive) {
+            this.browserControlEnablePending = false;
+            this.browserControlHasTarget = false;
+        }
 
         if (this.browserControlActive && this.debugToolsActive) {
             this.toggleDebugTools(false);
@@ -234,15 +271,23 @@ export class AppController {
         }
 
         this.ui.setBrowserControlVisible(this.browserControlActive);
+        if (!this.browserControlActive) {
+            this.ui.updateBrowserControlState?.({ tab: null, attached: false });
+        }
     }
 
     toggleBrowserControl(forceState = null) {
-        if (forceState !== null) {
-            if (this.browserControlActive === forceState) return;
-            this.setBrowserControlActiveState(forceState);
-        } else {
-            this.setBrowserControlActiveState(!this.browserControlActive);
+        const nextState = forceState === null ? !this.browserControlActive : forceState === true;
+        if (nextState === this.browserControlActive) return;
+
+        // A control task is a single run. Stop it when the user disables
+        // browser control, while leaving ordinary chat generations untouched.
+        if (!nextState && this.prompt.generatingWithBrowserControl === true) {
+            this.prompt.cancel();
         }
+
+        this.browserControlEnablePending = nextState;
+        this.setBrowserControlActiveState(nextState);
 
         // Signal background to start/stop debugger session immediately
         sendToBackground({
@@ -276,7 +321,16 @@ export class AppController {
     }
 
     handleTabSelected(tabId, shouldSwitch = true) {
+        if (!this.browserControlActive) return;
         sendToBackground({ action: 'SWITCH_TAB', tabId: tabId, switchVisual: shouldSwitch });
+    }
+
+    showStorageWarning(message) {
+        this.ui.updateStatus(message);
+        clearTimeout(this.storageWarningTimer);
+        this.storageWarningTimer = setTimeout(() => {
+            if (this.ui.chat.statusDiv?.innerText === message) this.ui.updateStatus('');
+        }, 12000);
     }
 
     handleNewChat() {
@@ -310,11 +364,12 @@ export class AppController {
 
     handleModelChange(model) {
         const connectionData = this.ui.settings?.connectionData;
-        const provider =
-            connectionData?.provider ||
-            (connectionData?.useOfficialApi === true ? 'official' : DEFAULT_PROVIDER);
-        if (provider === 'openai' && connectionData) {
-            connectionData.openaiSelectedModel = model;
+        const provider = this.getConnectionProvider();
+        if (connectionData) {
+            connectionData.selectedModel = model;
+            if (provider === 'openai') connectionData.openaiSelectedModel = model;
+            if (provider === 'web') connectionData.webSelectedModel = model;
+            if (provider === 'official') connectionData.officialSelectedModel = model;
         }
         if (isDedicatedApiProvider(provider) && connectionData) {
             const providers = connectionData.dedicatedApiProviders || {};
@@ -328,7 +383,7 @@ export class AppController {
             };
         }
         if (provider === 'web') {
-            this.ui.syncThinkingForModel?.(model, { saveIfChanged: true });
+            this.syncWebThinkingForModel(model, { saveIfChanged: true });
         } else {
             this.ui.syncThinkingForModel?.(model);
         }
@@ -336,6 +391,54 @@ export class AppController {
             {
                 action: 'SAVE_MODEL',
                 payload: { provider, model },
+            },
+            '*'
+        );
+    }
+
+    syncWebThinkingForModel(model = this.getSelectedModel(), { saveIfChanged = false } = {}) {
+        const connectionData = this.ui.settings?.connectionData;
+        if (!connectionData) return null;
+
+        const provider = this.getConnectionProvider();
+        if (provider !== 'web' || !supportsWebThinking(model)) {
+            this.ui.updateWebThinkingToggle?.(connectionData);
+            return null;
+        }
+
+        const previousLevel = connectionData.webThinkingLevel;
+        const nextLevel = normalizeWebThinkingLevelForModel(model, previousLevel);
+        this.applyWebThinkingLevel(
+            connectionData,
+            nextLevel,
+            saveIfChanged && previousLevel && previousLevel !== nextLevel
+        );
+        return nextLevel;
+    }
+
+    handleWebThinkingToggle() {
+        const connectionData = this.ui.settings?.connectionData;
+        if (!connectionData) return;
+
+        const provider = this.getConnectionProvider();
+        const model = this.getSelectedModel();
+        if (provider !== 'web' || !supportsWebThinking(model)) {
+            this.ui.updateWebThinkingToggle?.(connectionData);
+            return;
+        }
+
+        const nextLevel = getNextWebThinkingLevel(model, connectionData.webThinkingLevel);
+        this.applyWebThinkingLevel(connectionData, nextLevel, true);
+    }
+
+    applyWebThinkingLevel(connectionData, nextLevel, save) {
+        connectionData.webThinkingLevel = nextLevel;
+        this.ui.updateWebThinkingToggle?.(connectionData);
+        if (!save) return;
+        window.parent.postMessage(
+            {
+                action: 'SAVE_WEB_THINKING_LEVEL',
+                payload: nextLevel,
             },
             '*'
         );
@@ -383,204 +486,267 @@ export class AppController {
         this.sessionFlow.enterDraft();
     }
 
-    getMessageCount(session) {
-        return Array.isArray(session?.messages) ? session.messages.length : 0;
-    }
-
-    hasNewAiMessage(session, previousMessageCount) {
-        const messages = Array.isArray(session?.messages) ? session.messages : [];
-        if (messages.length <= previousMessageCount) return false;
-        return messages.slice(previousMessageCount).some((message) => message?.role === 'ai');
-    }
-
-    syncCurrentSessionFromStorage(sessionId, previousMessageCount) {
-        const session = this.sessionManager.getSessionById(sessionId);
-        if (!this.hasNewAiMessage(session, previousMessageCount)) return false;
+    syncCurrentSessionFromStorage(previous) {
+        const session = this.sessionManager.getSessionById(previous.id);
+        if (!session) return;
+        // A second panel may append a question or edit an earlier turn, including
+        // a replacement of the same length. Metadata-only saves leave the view alone.
+        const { id, messages } = session;
+        if (
+            messages.length === previous.messages.length &&
+            messages.every(
+                (message, index) =>
+                    message?.role === previous.messages[index]?.role &&
+                    message?.text === previous.messages[index]?.text
+            )
+        )
+            return;
 
         const scrollState = this.ui.getChatScrollState ? this.ui.getChatScrollState() : null;
-        this.sessionFlow.switchToSession(sessionId, { restoreScrollState: scrollState });
-        this.messageHandler.markSessionRenderedFromStorage(
-            sessionId,
-            this.getMessageCount(session)
-        );
-        return true;
+        this.sessionFlow.switchToSession(id, { restoreScrollState: scrollState });
+        this.messageHandler.markSessionRenderedFromStorage(id, messages.length);
+    }
+
+    restoreTabContext(payload) {
+        const nextTabId = payload?.tabId || null;
+        const tabChanged = nextTabId !== this.currentTabId;
+        if (tabChanged && this.hasComposerContent()) {
+            this.saveInputDraftForTab(this.currentTabId);
+        }
+        if (this.currentTabId && this.currentTabId !== nextTabId) {
+            this.sessionFlow.interruptCapture();
+        }
+        this.currentTabId = nextTabId;
+        this.boundSessionId = payload?.sessionId || null;
+        // The composer is interactive before the initial tab lookup completes.
+        if (!this.sessionsRestored && this.sidePanelScope === DEFAULT_SIDE_PANEL_SCOPE) {
+            this.sessionFlow.draftTabId = this.currentTabId;
+        }
+        const pageContextAvailable = Number.isInteger(this.currentTabId) && this.currentTabId > 0;
+        this.ui.setPageContextAvailable?.(pageContextAvailable);
+        this.ui.setDebugToolsAvailable?.(pageContextAvailable);
+        this.ui.tabMention?.setCurrentTabId?.(this.currentTabId);
+        // When no webpage is bound the toggle is disabled — clear sticky "on"
+        // so UI and SEND_PROMPT includePageContext stay consistent.
+        if (!pageContextAvailable && this.pageContextActive) {
+            this.pageContextActive = false;
+            this.ui.chat?.togglePageContext?.(false);
+        }
+        // Only migrate on an actual tab change: title/url updates also post
+        // this message, and re-sending the toggle would restart capture.
+        if (this.debugToolsActive && (tabChanged || !pageContextAvailable)) {
+            if (pageContextAvailable) {
+                sendToBackground({ action: 'TOGGLE_DEBUG_TOOLS', enabled: true });
+            } else {
+                this.toggleDebugTools(false);
+            }
+        }
+        if (this.sessionsRestored && this.sidePanelScope === DEFAULT_SIDE_PANEL_SCOPE) {
+            this.restoreRememberedTabSession();
+        }
+        if (tabChanged) {
+            this.restoreInputDraftForTab(this.currentTabId, { force: true });
+        }
+    }
+
+    restoreSessions(payload) {
+        const restoredSessions = Array.isArray(payload) ? payload : [];
+        const previousCurrentId = this.sessionManager.currentSessionId;
+        const previousCurrentSession = this.sessionManager.getCurrentSession();
+
+        const wasRestored = this.sessionsRestored;
+        this.sessionManager.setSessions(restoredSessions);
+        this.sessionFlow.pruneDrafts();
+        if (previousCurrentId && !this.sessionManager.currentSessionId) {
+            this.sessionFlow.changeComposer(null, { discardCurrent: true });
+        }
+        this.sessionsRestored = true;
+        this.sessionFlow.refreshHistoryUI();
+        if (this.sessionManager.sessions.length !== restoredSessions.length) {
+            saveSessionsToStorage(this.sessionManager.getPersistableSessions(), {
+                type: 'pruneSessions',
+            });
+        }
+
+        if (previousCurrentId && previousCurrentSession) {
+            this.syncCurrentSessionFromStorage(previousCurrentSession);
+        }
+
+        // A storage update must not replace an open conversation or an unsent draft.
+        if (wasRestored && !previousCurrentId) return;
+        if (this.sessionManager.currentSessionId && this.sessionManager.getCurrentSession()) return;
+        if (this.sidePanelScope === DEFAULT_SIDE_PANEL_SCOPE) {
+            this.restoreRememberedTabSession();
+            return;
+        }
+
+        const [firstSession] = this.sessionManager.getSortedSessions();
+        if (shouldRestoreSession(firstSession, this.sidebarRestoreBehavior)) {
+            this.switchToSession(firstSession.id);
+        } else {
+            this.sessionFlow.enterDraft();
+        }
+    }
+
+    handlePanelMessage(action, payload) {
+        switch (action) {
+            case 'STORAGE_QUOTA_EXCEEDED': {
+                const usedPercent = Number.isFinite(payload?.usedPercent)
+                    ? payload.usedPercent
+                    : 95;
+                this.showStorageWarning(formatT('storageQuotaExceeded', { usedPercent }));
+                return;
+            }
+            case 'HISTORY_LOAD_FAILED':
+                this.showStorageWarning(t('historyLoadFailed'));
+                return;
+            case 'HISTORY_SAVE_FAILED':
+                this.showStorageWarning(t('historySaveFailed'));
+                return;
+            case 'RESTORE_SIDEBAR_BEHAVIOR':
+                this.sidebarRestoreBehavior = payload;
+                this.ui.settings.updateSidebarBehavior(payload);
+                return;
+            case 'RESTORE_SIDE_PANEL_SCOPE':
+                this.sidePanelScope = payload || DEFAULT_SIDE_PANEL_SCOPE;
+                this.ui.settings.updateSidePanelScope(payload);
+                return;
+            case 'RESTORE_CONTEXT_SETTINGS':
+                this.ui.settings.updateContextSettings(payload);
+                return;
+            case 'RESTORE_INPUT_DRAFTS':
+                this.hydrateInputDrafts(payload);
+                this.restoreInputDraftForTab(this.currentTabId);
+                return;
+            case 'RESTORE_SIDE_PANEL_TAB_CONTEXT':
+                this.restoreTabContext(payload);
+                return;
+            case 'RESTORE_GROUPS':
+                this.sessionManager.setGroups(payload);
+                if (this.sessionsRestored) this.sessionFlow.refreshHistoryUI();
+                return;
+            case 'RESTORE_SESSIONS':
+                this.restoreSessions(payload);
+                return;
+            case 'RESTORE_CONNECTION_SETTINGS':
+                this.ui.settings.updateConnectionSettings(payload);
+                this.ui.updateModelList(payload);
+                return;
+            case 'RESTORE_WEB_MODEL_LOCKS':
+                this.ui.updateWebModelLocks(payload);
+                return;
+        }
+    }
+
+    showTemporaryStatus(message) {
+        this.ui.updateStatus(message);
+        setTimeout(() => {
+            if (!this.isGenerating) this.ui.updateStatus('');
+        }, 3000);
+    }
+
+    handleBackgroundRequestError(payload) {
+        const { requestAction, requestId, error } = payload;
+        // Panel-owned requests (MCP test, model list) render their own
+        // progress UI. Clearing the chat's generating state for them would
+        // also drop a reply that is still streaming in.
+        if (this.ui.handleBackgroundRequestFailure?.(requestAction || null, error || '')) return;
+        if (requestAction === 'INITIATE_CAPTURE') {
+            this.messageHandler.handleScreenCaptureError(payload);
+            return;
+        }
+        if (requestAction === 'GET_ACTIVE_SELECTION') {
+            this.messageHandler.handleSelectionResult(payload);
+            return;
+        }
+        if (requestAction === 'FETCH_IMAGE' && requestId) {
+            this.messageHandler.handleImageResult(payload);
+            return;
+        }
+
+        // Only a failure of the in-flight prompt can end generation.
+        if (requestAction === 'CANCEL_PROMPT' && this.isGenerating) return;
+        const status = error || 'Background request failed.';
+        if (requestAction !== 'SEND_PROMPT') {
+            this.showTemporaryStatus(status);
+            return;
+        }
+        if (!this.isGenerating || !this.messageHandler.matchesRequest(payload)) return;
+        this.prompt.forceClearGenerating({ status, keepStatusMs: 3000 });
+    }
+
+    handleBrowserControlToggleResult(payload) {
+        if (this.browserControlActive !== payload.enabled) return;
+        this.browserControlEnablePending = false;
+        if (payload.status !== 'error') return;
+        this.setBrowserControlActiveState(!payload.enabled);
+        this.showTemporaryStatus(payload.error || 'Browser control could not be updated.');
+    }
+
+    handleTabLock(payload) {
+        if (!this.browserControlActive) return;
+        if (
+            Number.isInteger(payload.tabId) &&
+            Number.isInteger(this.currentTabId) &&
+            payload.tabId !== this.currentTabId
+        ) {
+            return;
+        }
+
+        if (payload.tab === null) {
+            // An empty broadcast while Chrome is choosing a target is
+            // normal. Only a confirmed lock can subsequently be lost.
+            if (this.browserControlEnablePending || !this.browserControlHasTarget) return;
+            // A deliberate close_page still has a final reply to deliver.
+            if (this.prompt.generatingWithBrowserControl && !payload.closedByTool) {
+                // The background already ended control. A global cancel
+                // here could interrupt a newer task in another panel.
+                this.prompt.cancel({ notifyBackground: false });
+            }
+            this.setBrowserControlActiveState(false);
+            return;
+        }
+        if (!Number.isInteger(payload.tab?.id) || payload.tab.id <= 0) return;
+        this.browserControlHasTarget = true;
+        if (payload.attached === true) this.browserControlEnablePending = false;
+        this.ui.updateBrowserControlState({
+            tab: payload.tab,
+            attached: payload.attached === true,
+        });
     }
 
     async handleIncomingMessage(event) {
         const { action, payload } = event.data || {};
-        if (!action) return;
-
-        if (action === 'RESTORE_SIDEBAR_BEHAVIOR') {
-            this.sidebarRestoreBehavior = payload;
-            this.ui.settings.updateSidebarBehavior(payload);
+        if (action !== 'BACKGROUND_MESSAGE') {
+            this.handlePanelMessage(action, payload);
             return;
         }
-        if (action === 'RESTORE_SIDE_PANEL_SCOPE') {
-            this.sidePanelScope = payload || DEFAULT_SIDE_PANEL_SCOPE;
-            this.ui.settings.updateSidePanelScope(payload);
-            return;
-        }
-        if (action === 'RESTORE_CONTEXT_SETTINGS') {
-            this.ui.settings.updateContextSettings(payload);
-            return;
-        }
-        if (action === 'RESTORE_INPUT_DRAFTS') {
-            this.hydrateInputDrafts(payload);
-            this.restoreInputDraftForTab(this.currentTabId);
-            return;
-        }
-        if (action === 'RESTORE_SIDE_PANEL_TAB_CONTEXT') {
-            const nextTabId = payload?.tabId || null;
-            const tabChanged = nextTabId !== this.currentTabId;
-            if (tabChanged && this.hasComposerContent()) {
-                this.saveInputDraftForTab(this.currentTabId);
-            }
+        if (!payload || typeof payload !== 'object') return;
 
-            this.currentTabId = nextTabId;
-            this.currentTabUrl = payload?.url || '';
-            this.currentTabTitle = payload?.title || '';
-            this.boundSessionId = payload?.sessionId || null;
-            const pageContextAvailable =
-                Number.isInteger(this.currentTabId) && this.currentTabId > 0;
-            this.ui.setPageContextAvailable?.(pageContextAvailable);
-            this.ui.setDebugToolsAvailable?.(pageContextAvailable);
-            this.ui.tabMention?.setCurrentTabId?.(this.currentTabId);
-            // Only migrate on an actual tab change: title/url updates also post
-            // this message, and re-sending the toggle would restart capture.
-            if (this.debugToolsActive && (tabChanged || !pageContextAvailable)) {
-                if (pageContextAvailable) {
-                    sendToBackground({ action: 'TOGGLE_DEBUG_TOOLS', enabled: true });
-                } else {
-                    this.toggleDebugTools(false);
-                }
-            }
-            if (this.sessionsRestored && this.sidePanelScope === DEFAULT_SIDE_PANEL_SCOPE) {
-                this.restoreRememberedTabSession();
-            }
-            if (tabChanged) {
-                this.restoreInputDraftForTab(this.currentTabId, { force: true });
-            }
-            return;
-        }
-        if (action === 'RESTORE_GROUPS') {
-            this.sessionManager.setGroups(payload);
-            if (this.sessionsRestored) {
-                this.sessionFlow.refreshHistoryUI();
-            }
-            return;
-        }
-
-        if (action === 'RESTORE_SESSIONS') {
-            const restoredSessions = Array.isArray(payload) ? payload : [];
-            const previousCurrentId = this.sessionManager.currentSessionId;
-            const previousCurrentSession = this.sessionManager.getCurrentSession();
-            const previousMessageCount = this.getMessageCount(previousCurrentSession);
-
-            this.sessionManager.setSessions(restoredSessions);
-            this.sessionsRestored = true;
-            this.sessionFlow.refreshHistoryUI();
-            if (this.sessionManager.sessions.length !== restoredSessions.length) {
-                saveSessionsToStorage(this.sessionManager.getPersistableSessions(), {
-                    type: 'pruneSessions',
-                });
-            }
-
-            if (previousCurrentId && previousCurrentSession) {
-                this.syncCurrentSessionFromStorage(previousCurrentId, previousMessageCount);
-            }
-
-            const currentId = this.sessionManager.currentSessionId;
-            const currentSessionExists = this.sessionManager.getCurrentSession();
-
-            // If we are initializing (no current session yet), apply the behavior logic
-            if (!currentId || !currentSessionExists) {
-                const sorted = this.sessionManager.getSortedSessions();
-
-                let shouldRestore = false;
-
-                if (this.sidebarRestoreBehavior === 'new') {
-                    shouldRestore = false;
-                } else if (this.sidebarRestoreBehavior === 'restore') {
-                    shouldRestore = true;
-                } else {
-                    // 'auto' mode: Restore if last active within 10 minutes
-                    if (sorted.length > 0) {
-                        const lastActive = sorted[0].timestamp;
-                        const now = Date.now();
-                        const tenMinutes = 10 * 60 * 1000;
-                        if (now - lastActive < tenMinutes) {
-                            shouldRestore = true;
-                        }
-                    }
-                }
-
-                if (this.sidePanelScope === DEFAULT_SIDE_PANEL_SCOPE) {
-                    this.restoreRememberedTabSession();
-                } else if (shouldRestore && sorted.length > 0) {
-                    this.switchToSession(sorted[0].id);
-                } else {
-                    this.handleNewChat();
-                }
-            }
-            return;
-        }
-
-        if (action === 'RESTORE_CONNECTION_SETTINGS') {
-            this.ui.settings.updateConnectionSettings(payload);
-            // The model list depends on the full connection settings payload.
-            this.ui.updateModelList(payload);
-            return;
-        }
-
-        if (action === 'BACKGROUND_MESSAGE' && payload && typeof payload === 'object') {
-            if (payload.action === 'SWITCH_SESSION') {
+        switch (payload.action) {
+            case 'SWITCH_SESSION':
                 this.switchToSession(payload.sessionId);
                 return;
-            }
-            if (payload.action === 'ACTIVATE_BROWSER_CONTROL') {
+            case 'ACTIVATE_BROWSER_CONTROL':
                 this.toggleBrowserControl(true);
-                if (this.ui.inputFn) this.ui.inputFn.focus();
+                this.ui.inputFn?.focus();
                 return;
-            }
-            if (payload.action === 'BROWSER_CONTROL_TOGGLE_RESULT') {
-                if (payload.status === 'error' && this.browserControlActive === payload.enabled) {
-                    this.setBrowserControlActiveState(!payload.enabled);
-                    this.ui.updateStatus(payload.error || 'Browser control could not be updated.');
-                    setTimeout(() => {
-                        if (!this.isGenerating) this.ui.updateStatus('');
-                    }, 3000);
-                }
+            case 'BROWSER_CONTROL_TOGGLE_RESULT':
+                this.handleBrowserControlToggleResult(payload);
                 return;
-            }
-            if (payload.action === 'BACKGROUND_REQUEST_ERROR') {
-                // Panel-owned requests (MCP test, model list) render their own
-                // progress UI. Clearing the chat's generating state for them
-                // would also drop a reply that is still streaming in.
-                const handledBySettings = this.ui.handleBackgroundRequestFailure?.(
-                    payload.requestAction || null,
-                    payload.error || ''
-                );
-                if (handledBySettings) return;
-
-                // SEND_PROMPT sets isGenerating before the parent forwards the
-                // message. Clear loading if sendMessage failed mid-flight.
-                this.prompt.forceClearGenerating({
-                    status: payload.error || 'Background request failed.',
-                    keepStatusMs: 3000,
-                });
+            case 'BACKGROUND_REQUEST_ERROR':
+                this.handleBackgroundRequestError(payload);
                 return;
-            }
-            if (payload.action === 'SERVICE_WORKER_STARTED') {
-                // The worker also announces itself when a send wakes it from
-                // idle. Clearing on the bare announcement would drop that live
-                // run and its stream, so confirm it has no run for this session.
-                if (this.isGenerating) {
+            case 'SERVICE_WORKER_STARTED':
+                // A numbered send can itself wake the worker and already has an idle timer.
+                if (this.isGenerating && !this.prompt.requestId) {
+                    // The worker also announces itself when an unnumbered send wakes it
+                    // from idle. Probe before dropping a live run and its stream.
                     this._workerProbeSessionId = this.generatingSessionId;
                     sendToBackground({ action: 'GET_ACTIVE_RUN_STATE' });
                 }
                 return;
-            }
-            if (payload.action === 'ACTIVE_RUN_STATE') {
+            case 'ACTIVE_RUN_STATE': {
                 const probeSessionId = this._workerProbeSessionId;
                 this._workerProbeSessionId = undefined;
                 if (probeSessionId === undefined) return;
@@ -598,33 +764,27 @@ export class AppController {
                 this.prompt.forceClearGenerating();
                 return;
             }
-            if (payload.action === 'OPEN_TABS_RESULT') {
+            case 'OPEN_TABS_RESULT':
                 if (payload.error) {
-                    this.ui.updateStatus(payload.error);
-                    setTimeout(() => {
-                        if (!this.isGenerating) this.ui.updateStatus('');
-                    }, 3000);
+                    this.showTemporaryStatus(payload.error);
                     return;
                 }
+                if (!this.browserControlActive) return;
                 this.ui.openTabSelector(
                     payload.tabs,
                     (tabId, shouldSwitch) => this.handleTabSelected(tabId, shouldSwitch),
                     payload.lockedTabId
                 );
                 return;
-            }
-            if (payload.action === 'TAB_LOCKED') {
-                if (this.ui && this.ui.updateBrowserControlState) {
-                    this.ui.updateBrowserControlState({
-                        tab: payload.tab || null,
-                        attached: payload.attached === true,
-                    });
-                } else if (this.ui && this.ui.tabSelector) {
-                    this.ui.tabSelector.updateTrigger(payload.tab);
-                }
+            case 'TAB_LOCKED':
+                this.handleTabLock(payload);
+                return;
+            case 'PAGE_CONTEXT_RESULT': {
+                const count = new Intl.NumberFormat().format(payload.length);
+                this.showTemporaryStatus(t('pageReadSuccess').replace('{count}', count));
                 return;
             }
-            if (payload.action === 'HISTORY_SAVE_BLOCKED') {
+            case 'HISTORY_SAVE_BLOCKED':
                 // Storage refused the session save; the chat on screen is ahead
                 // of what a reload would restore, so say so instead of staying quiet.
                 this.ui.updateStatus(t('historySaveBlocked'));
@@ -632,12 +792,10 @@ export class AppController {
                     if (!this.isGenerating) this.ui.updateStatus('');
                 }, 4000);
                 return;
-            }
-            if (payload.action === 'MENTION_TABS_RESULT') {
+            case 'MENTION_TABS_RESULT':
                 this.ui.tabMention?.setCandidates?.(payload.tabs, payload.currentTabId);
                 return;
-            }
-            if (payload.action === 'DEBUG_TOOLS_RESULT') {
+            case 'DEBUG_TOOLS_RESULT': {
                 const enabled = payload.enabled === true && payload.status !== 'error';
                 this.setDebugToolsActiveState(enabled);
 
@@ -654,12 +812,11 @@ export class AppController {
                 }
                 return;
             }
-            if (payload.action === 'DEBUG_TOOLS_STOPPED') {
+            case 'DEBUG_TOOLS_STOPPED':
                 this.setDebugToolsActiveState(false);
                 return;
-            }
-
-            await this.messageHandler.handle(payload);
+            default:
+                await this.messageHandler.handle(payload);
         }
     }
 }

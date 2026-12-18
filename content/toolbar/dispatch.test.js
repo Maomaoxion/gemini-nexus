@@ -11,6 +11,30 @@ describe('ToolbarDispatcher', () => {
         await installDispatcher();
     });
 
+    it.each([true, false])(
+        'enables grammar actions only for editable selections (%s)',
+        async (editable) => {
+            const controller = {
+                currentSelection: 'Selected text',
+                lastSessionId: 'previous',
+                inputManager: { source: editable ? {} : null },
+                ui: { getSelectedModel: () => 'auto', setGrammarMode: vi.fn() },
+                actions: { handleQuickAction: vi.fn() },
+            };
+
+            await new window.GeminiToolbarDispatcher(controller).dispatch('grammar');
+            expect(controller.ui.setGrammarMode).toHaveBeenCalledWith(editable);
+            expect(controller.lastSessionId).toBeNull();
+            expect(controller.actions.handleQuickAction).toHaveBeenCalledWith(
+                'grammar',
+                'Selected text',
+                undefined,
+                'auto',
+                undefined
+            );
+        }
+    );
+
     it('dispatches image text translation through the image translate prompt', async () => {
         const rect = { left: 10, top: 20, width: 200, height: 120 };
         const controller = {
@@ -145,6 +169,29 @@ describe('ToolbarDispatcher', () => {
             rect,
             'remove_text',
             'gemini-3-pro'
+        );
+    });
+
+    it('discards a slow image read after a second image action', async () => {
+        const controller = {
+            ui: { getSelectedModel: () => 'auto', hideImageButton: vi.fn() },
+            actions: { handleImagePrompt: vi.fn() },
+            imageDetector: { getCurrentImage: () => ({ getBoundingClientRect: () => ({}) }) },
+        };
+        const pending = Promise.withResolvers();
+        const dispatcher = new window.GeminiToolbarDispatcher(controller);
+        vi.spyOn(dispatcher, '_resolveImageUrl')
+            .mockReturnValueOnce(pending.promise)
+            .mockResolvedValueOnce('new');
+        const previous = dispatcher.dispatch('image_extract');
+        await dispatcher.dispatch('image_extract');
+        pending.resolve('old');
+        await previous;
+        expect(controller.actions.handleImagePrompt).toHaveBeenCalledExactlyOnceWith(
+            'new',
+            {},
+            'ocr',
+            'auto'
         );
     });
 

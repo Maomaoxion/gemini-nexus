@@ -33,6 +33,7 @@ describe('HeaderTemplate', () => {
         const wrapper = document.querySelector('.model-select-wrapper');
         const nativeSelect = document.getElementById('model-select');
         const trigger = document.getElementById('model-picker-trigger');
+        const thinkingToggle = document.getElementById('web-thinking-toggle');
         const menu = document.getElementById('model-picker-menu');
         const listbox = document.getElementById('model-picker-listbox');
         const effort = document.getElementById('model-picker-effort');
@@ -43,8 +44,12 @@ describe('HeaderTemplate', () => {
         expect(trigger.getAttribute('aria-haspopup')).toBe('listbox');
         expect(trigger.getAttribute('aria-expanded')).toBe('false');
         expect(trigger.querySelector('.model-picker-current')).not.toBeNull();
-        expect(trigger.querySelector('.model-picker-current').textContent).toBe('3.8 Flash');
-        expect(trigger.querySelectorAll('.model-picker-trigger-icon svg')).toHaveLength(1);
+        expect(trigger.querySelector('.model-picker-current').textContent).toBe('Gemini Auto');
+        expect(trigger.querySelectorAll('svg')).toHaveLength(0);
+        expect(wrapper.contains(thinkingToggle)).toBe(true);
+        expect(thinkingToggle.hidden).toBe(true);
+        expect(thinkingToggle.getAttribute('data-i18n-title')).toBe('headerThinkingToggleAria');
+        expect(thinkingToggle.querySelectorAll('svg')).toHaveLength(1);
         expect(menu.hidden).toBe(true);
         expect(listbox.getAttribute('role')).toBe('listbox');
         expect(effort.hidden).toBe(true);

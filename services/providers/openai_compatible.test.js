@@ -70,9 +70,11 @@ function makeOpenRouterReasoningStream() {
 describe('sendOpenAIMessage', () => {
     beforeEach(() => {
         vi.clearAllMocks();
-        global.fetch = vi.fn().mockResolvedValue({
-            ok: true,
-            body: makeChatSseStream('done'),
+        global.fetch = vi.fn().mockImplementation(async (url) => {
+            const event = url.endsWith('/responses')
+                ? { type: 'response.output_text.delta', delta: 'done' }
+                : { choices: [{ delta: { content: 'done' } }] };
+            return new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`);
         });
     });
 

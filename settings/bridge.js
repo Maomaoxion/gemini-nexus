@@ -1,54 +1,32 @@
-import { DEFAULT_SIDE_PANEL_SCOPE, normalizeShortcutDefaults } from '../shared/config/constants.js';
+import {
+    DEFAULT_CONTEXT_MODE,
+    DEFAULT_CONTEXT_RECENT_TURNS,
+    DEFAULT_SIDE_PANEL_SCOPE,
+    normalizeShortcutDefaults,
+} from '../shared/config/constants.js';
 import { normalizeContextWindowTokens } from '../shared/models/context_window.js';
-import { getRuntimeLastError } from '../shared/logging/runtime_error.js';
-import {
-    createConnectionSettingsPayload,
-    createConnectionStorageUpdate,
-} from '../shared/settings/connection.js';
-import {
-    CUSTOM_SELECTION_TOOLS_STORAGE_KEY,
-    normalizeCustomSelectionTools,
-} from '../shared/settings/selection_tools.js';
-import {
-    normalizeAccountIndicesSetting,
-    normalizeBlacklistSetting,
-    normalizeLanguageSetting,
-    normalizeSidebarBehaviorSetting,
-    normalizeSidePanelScopeSetting,
-    normalizeThemeSetting,
-    normalizeToggleEnabled,
-} from '../shared/settings/save_normalize.js';
+import { createConnectionSettingsPayload } from '../shared/settings/connection.js';
+import { CUSTOM_SELECTION_TOOLS_STORAGE_KEY } from '../shared/settings/selection_tools.js';
+import { createSettingsStorageUpdate } from '../shared/settings/save_normalize.js';
 import {
     HISTORY_STORAGE_KEYS,
     SETTINGS_STORAGE_KEYS,
     buildDataExportFilename,
     buildHistoryExportPayload,
-    buildHistoryImportStorageUpdate,
     buildSettingsExportPayload,
-    buildSettingsImportStorageUpdate,
 } from '../shared/data_management/index.js';
+import { saveSettingsForm } from '../sidepanel/core/bridge_storage.js';
 import { downloadText } from '../sidepanel/core/downloads.js';
+import {
+    getLocalStorageData,
+    writeHistoryImport,
+    writeLocalStorageData,
+    writeSettingsImport,
+} from '../sidepanel/core/data_import.js';
 import { formatT } from '../sandbox/core/i18n.js';
 import { buildSessionStorageReport } from '../sandbox/core/session_storage_report.js';
 
 const SESSION_STORAGE_KEYS = ['geminiSessions', 'geminiDeletedSessionIds'];
-
-function getLocalStorageData(keys) {
-    return new Promise((resolve, reject) => {
-        try {
-            chrome.storage.local.get(keys, (result) => {
-                const readError = getRuntimeLastError();
-                if (readError) {
-                    reject(readError);
-                    return;
-                }
-                resolve(result || {});
-            });
-        } catch (error) {
-            reject(error);
-        }
-    });
-}
 
 function setLocalStorageData(storageUpdate) {
     try {
@@ -61,38 +39,20 @@ function setLocalStorageData(storageUpdate) {
     }
 }
 
-function setLocalStorageDataAsync(storageUpdate) {
-    return new Promise((resolve, reject) => {
-        let settled = false;
-        const complete = () => {
-            if (settled) return;
-            settled = true;
-            const writeError = getRuntimeLastError();
-            if (writeError) {
-                reject(writeError);
-                return;
-            }
-            resolve();
-        };
-
-        try {
-            const writeResult = chrome.storage.local.set(storageUpdate, complete);
-            if (writeResult && typeof writeResult.then === 'function') {
-                writeResult.then(complete).catch(reject);
-            } else if (chrome.storage.local.set.length < 2) {
-                queueMicrotask(complete);
-            }
-        } catch (error) {
-            reject(error);
-        }
-    });
+function hasOwn(object, key) {
+    return Boolean(object) && typeof object === 'object' && Object.hasOwn(object, key);
 }
 
-function normalizeContextSettings(payload) {
-    return {
-        windowAuto: payload?.windowAuto !== false,
-        windowTokens: normalizeContextWindowTokens(payload?.windowTokens, 0),
-    };
+function createContextSettingsUpdate(payload) {
+    const update = {};
+    if (hasOwn(payload, 'windowAuto') || hasOwn(payload, 'windowTokens')) {
+        update.geminiContextWindowAuto = payload.windowAuto !== false;
+        update.geminiContextWindowTokens = normalizeContextWindowTokens(payload.windowTokens, 0);
+    }
+    if (hasOwn(payload, 'mode') || hasOwn(payload, 'recentTurns')) {
+        Object.assign(update, createSettingsStorageUpdate('SAVE_CONTEXT_SETTINGS', payload));
+    }
+    return update;
 }
 
 export class StandaloneSettingsBridge {
@@ -103,11 +63,11 @@ export class StandaloneSettingsBridge {
 
     init() {
         window.addEventListener('message', this.handleWindowMessage);
-        this.controller.setSessionStorageHooks({
+        this.controller.setSessionStorageHooks?.({
             getSessionStorageReport: () => this.readSessionStorageReport(),
             deleteSessions: (sessionIds) => this.deleteSessions(sessionIds),
         });
-        this.controller.setContextWindowHooks({
+        this.controller.setContextWindowHooks?.({
             getContextWindow: (payload) => this.requestContextWindow(payload),
         });
     }
@@ -162,7 +122,7 @@ export class StandaloneSettingsBridge {
             deletedSessionIds[sessionId] = Date.now();
         }
 
-        await setLocalStorageDataAsync({
+        await writeLocalStorageData({
             geminiSessions: remaining,
             geminiDeletedSessionIds: deletedSessionIds,
         });
@@ -205,6 +165,8 @@ export class StandaloneSettingsBridge {
         );
         this.controller.updateAccountIndices(localStorageData.geminiAccountIndices || '0');
         this.controller.updateContextSettings({
+            mode: localStorageData.geminiContextMode || DEFAULT_CONTEXT_MODE,
+            recentTurns: localStorageData.geminiContextRecentTurns || DEFAULT_CONTEXT_RECENT_TURNS,
             windowAuto: localStorageData.geminiContextWindowAuto !== false,
             windowTokens: Number.parseInt(localStorageData.geminiContextWindowTokens, 10) || 0,
         });
@@ -230,82 +192,23 @@ export class StandaloneSettingsBridge {
         }
 
         const { action, payload } = event.data || {};
+        if (action === 'SAVE_SETTINGS_FORM') return saveSettingsForm(payload);
+        if (action === 'SAVE_CONTEXT_SETTINGS') {
+            const update = createContextSettingsUpdate(payload);
+            if (Object.keys(update).length > 0) setLocalStorageData(update);
+            return;
+        }
+        const update = createSettingsStorageUpdate(action, payload);
+        if (update) {
+            if (action === 'SAVE_THEME') localStorage.setItem('geminiTheme', update.geminiTheme);
+            if (action === 'SAVE_LANGUAGE')
+                localStorage.setItem('geminiLanguage', update.geminiLanguage);
+            setLocalStorageData(update);
+            return;
+        }
         switch (action) {
             case 'FORWARD_TO_BACKGROUND':
                 this.forwardToBackground(payload);
-                return;
-            case 'SAVE_SHORTCUTS':
-                setLocalStorageData({ geminiShortcuts: normalizeShortcutDefaults(payload) });
-                return;
-            case 'SAVE_THEME': {
-                const theme = normalizeThemeSetting(payload);
-                localStorage.setItem('geminiTheme', theme);
-                setLocalStorageData({ geminiTheme: theme });
-                return;
-            }
-            case 'SAVE_LANGUAGE': {
-                const language = normalizeLanguageSetting(payload);
-                localStorage.setItem('geminiLanguage', language);
-                setLocalStorageData({ geminiLanguage: language });
-                return;
-            }
-            case 'SAVE_TEXT_SELECTION':
-                setLocalStorageData({
-                    geminiTextSelectionEnabled: normalizeToggleEnabled(payload),
-                });
-                return;
-            case 'SAVE_TEXT_SELECTION_BLACKLIST':
-                setLocalStorageData({
-                    geminiTextSelectionBlacklist: normalizeBlacklistSetting(payload),
-                });
-                return;
-            case 'SAVE_CUSTOM_SELECTION_TOOLS':
-                setLocalStorageData({
-                    [CUSTOM_SELECTION_TOOLS_STORAGE_KEY]: normalizeCustomSelectionTools(payload),
-                });
-                return;
-            case 'SAVE_IMAGE_TOOLS':
-                setLocalStorageData({ geminiImageToolsEnabled: normalizeToggleEnabled(payload) });
-                return;
-            case 'SAVE_IMAGE_TOOLS_BLACKLIST':
-                setLocalStorageData({
-                    geminiImageToolsBlacklist: normalizeBlacklistSetting(payload),
-                });
-                return;
-            case 'SAVE_GENERATED_IMAGE_WATERMARK_REMOVAL':
-                setLocalStorageData({
-                    geminiGeneratedImageWatermarkRemovalEnabled: normalizeToggleEnabled(payload),
-                });
-                return;
-            case 'SAVE_SIDEBAR_BEHAVIOR':
-                setLocalStorageData({
-                    geminiSidebarBehavior: normalizeSidebarBehaviorSetting(payload),
-                });
-                return;
-            case 'SAVE_SIDE_PANEL_SCOPE':
-                setLocalStorageData({
-                    geminiSidePanelScope: normalizeSidePanelScopeSetting(payload),
-                });
-                return;
-            case 'SAVE_ACCOUNT_INDICES':
-                setLocalStorageData({
-                    geminiAccountIndices: normalizeAccountIndicesSetting(payload),
-                });
-                return;
-            case 'SAVE_CONTEXT_SETTINGS':
-                {
-                    const context = normalizeContextSettings(payload);
-                    setLocalStorageData({
-                        geminiContextWindowAuto: context.windowAuto,
-                        geminiContextWindowTokens: context.windowTokens,
-                    });
-                }
-                return;
-            case 'SAVE_CONNECTION_SETTINGS':
-                setLocalStorageData(createConnectionStorageUpdate(payload));
-                return;
-            case 'EXPORT_HISTORY_DATA':
-                this.exportHistoryData();
                 return;
             case 'OPEN_EXTERNAL_URL':
                 this.openExternalUrl(payload);
@@ -314,6 +217,9 @@ export class StandaloneSettingsBridge {
                 // The settings controller posts downloaded logs back through the
                 // window message channel; on the standalone page that is this page.
                 downloadText(payload?.text || '', payload?.filename || 'gemini-nexus-logs.txt');
+                return;
+            case 'EXPORT_HISTORY_DATA':
+                this.exportHistoryData();
                 return;
             case 'IMPORT_HISTORY_DATA':
                 this.importHistoryData(payload);
@@ -347,7 +253,11 @@ export class StandaloneSettingsBridge {
             );
         } catch (error) {
             console.warn('Unable to export history data:', error);
-            alert(formatT('dataExportFailed', { error: error?.message || String(error || '') }));
+            if (typeof alert === 'function') {
+                alert(
+                    formatT('dataExportFailed', { error: error?.message || String(error || '') })
+                );
+            }
         }
     }
 
@@ -362,19 +272,17 @@ export class StandaloneSettingsBridge {
             );
         } catch (error) {
             console.warn('Unable to export settings data:', error);
-            alert(formatT('dataExportFailed', { error: error?.message || String(error || '') }));
+            if (typeof alert === 'function') {
+                alert(
+                    formatT('dataExportFailed', { error: error?.message || String(error || '') })
+                );
+            }
         }
     }
 
     async importHistoryData(payload) {
         try {
-            const currentStorageData = await getLocalStorageData([
-                'geminiSessions',
-                'geminiGroups',
-                'geminiDeletedSessionIds',
-            ]);
-            const storageUpdate = buildHistoryImportStorageUpdate(payload, currentStorageData);
-            await setLocalStorageDataAsync(storageUpdate);
+            await writeHistoryImport(payload);
             window.postMessage(
                 {
                     action: 'DATA_IMPORT_RESULT',
@@ -389,8 +297,7 @@ export class StandaloneSettingsBridge {
 
     async importSettingsData(payload) {
         try {
-            const storageUpdate = buildSettingsImportStorageUpdate(payload);
-            await setLocalStorageDataAsync(storageUpdate);
+            await writeSettingsImport(payload);
             await this.restoreInitialState();
             window.postMessage(
                 {

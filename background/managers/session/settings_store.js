@@ -1,13 +1,17 @@
 import {
+    DEFAULT_CONTEXT_MODE,
+    DEFAULT_CONTEXT_RECENT_TURNS,
     DEFAULT_OFFICIAL_BASE_URL,
-    DEFAULT_OFFICIAL_MODELS,
     DEFAULT_THINKING_LEVEL,
 } from '../../../shared/config/constants.js';
 import {
     getConnectionProvider,
+    getOfficialApiModels,
+    getSelectedModelForProvider,
     getOpenAIWebSearchStorageKeys,
     CONNECTION_STORAGE_KEYS,
 } from '../../../shared/settings/connection.js';
+import { getWebAccountIndex } from '../../../shared/models/web_models.js';
 import { normalizeWebThinkingLevel } from '../../../shared/models/web_thinking.js';
 import { normalizeOpenAIWebSearchSettings } from '../../../shared/settings/openai.js';
 import {
@@ -30,13 +34,19 @@ function normalizeProviderOverride(provider) {
 
 export async function getConnectionSettings(options = {}) {
     let stored;
+    let webAccountIndex;
     try {
         stored = await chrome.storage.local.get([
             ...CONNECTION_STORAGE_KEYS,
             'geminiApiKeyPointer',
             'geminiContextWindowAuto',
             'geminiContextWindowTokens',
+            'geminiAccountIndices',
+            'geminiAccountPointer',
+            'geminiContextMode',
+            'geminiContextRecentTurns',
         ]);
+        webAccountIndex = getWebAccountIndex(stored);
     } catch (error) {
         console.warn('[Gemini Nexus] Failed to read connection settings:', error);
         stored = {};
@@ -88,11 +98,13 @@ export async function getConnectionSettings(options = {}) {
 
     return {
         provider: provider,
+        selectedModel: getSelectedModelForProvider(stored, provider),
         webThinkingLevel: normalizeWebThinkingLevel(stored.geminiWebThinkingLevel),
         webTemporaryChat: stored.geminiWebTemporaryChat === true,
+        webAccountIndex,
         officialBaseUrl: stored.geminiOfficialBaseUrl || DEFAULT_OFFICIAL_BASE_URL,
         apiKey: activeApiKey,
-        officialModel: stored.geminiOfficialModel || DEFAULT_OFFICIAL_MODELS,
+        officialModel: getOfficialApiModels(stored).model,
         thinkingLevel: stored.geminiThinkingLevel || DEFAULT_THINKING_LEVEL,
         officialWebSearch: stored.geminiOfficialWebSearch === true,
         openaiBaseUrl: stored.geminiOpenaiBaseUrl || '',
@@ -102,6 +114,8 @@ export async function getConnectionSettings(options = {}) {
         openaiUseResponsesApi: openaiSettings.useResponsesApi,
         openaiWebSearch: openaiSettings.webSearch,
         dedicatedApiProviders: createDedicatedApiSettingsPayload(stored),
+        contextMode: stored.geminiContextMode || DEFAULT_CONTEXT_MODE,
+        contextRecentTurns: stored.geminiContextRecentTurns || DEFAULT_CONTEXT_RECENT_TURNS,
         contextWindowAuto: stored.geminiContextWindowAuto !== false,
         contextWindowTokens: stored.geminiContextWindowTokens || 0,
     };

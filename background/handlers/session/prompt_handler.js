@@ -15,8 +15,7 @@ import {
     updateBrowserControlFunctionResponses,
 } from './prompt/tool_loop.js';
 import { detectNarrationNudgeKind, runNarrationNudge } from './prompt/narration_nudge.js';
-import { toControlTabSummary } from '../../control/tabs.js';
-import { classifyProviderError } from '../../managers/session/error_classifier.js';
+import { providerErrorDetails } from '../../managers/session/error_classifier.js';
 
 // One free retry when the model narrates a browser step without tool JSON.
 const MAX_NARRATION_NUDGES = 1;
@@ -75,12 +74,13 @@ export class PromptHandler {
     }
 
     cancel() {
-        this.cancelActiveRun();
+        return this.cancelActiveRun();
     }
 
     createCancellationReply(request) {
         return {
             action: 'GEMINI_REPLY',
+            requestId: request.requestId,
             sessionId: request?.sessionId || null,
             text: REQUEST_CANCELLED_TEXT,
             status: 'cancelled',
@@ -105,7 +105,13 @@ export class PromptHandler {
     }
 
     isRunCancelled(run) {
-        return !run || run.cancelled || this.activeRun !== run;
+        if (!run || run.cancelled || this.activeRun !== run) return true;
+        if (run.controlEpoch === undefined) return false;
+        // Before activation the manager may still be stopped from a prior run.
+        // Only a change of epoch invalidates a prompt awaiting history writes.
+        return run.controlReady
+            ? !this.controlManager.isControlEpochCurrent(run.controlEpoch)
+            : this.controlManager.getControlEpoch() !== run.controlEpoch;
     }
 
     /** Whether a prompt run is still alive, and which session it belongs to. */
@@ -117,13 +123,39 @@ export class PromptHandler {
         };
     }
 
-    handle(request, sendResponse) {
+    handle(incoming, sendResponse, ownerTabId = incoming.sidePanelTabId, panelDocumentId) {
+        const requestId =
+            incoming.requestId ||
+            `sidepanel_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+        const request = { ...incoming, requestId };
+        const ownedByAnotherPanel = () =>
+            request.enableBrowserControl &&
+            this.controlManager?.isOwnedByAnotherPanel?.(ownerTabId) === true;
+        const ownershipError = 'Browser control is already active in another panel.';
+        // Reject another panel before it can supersede the current task.
+        if (ownedByAnotherPanel()) {
+            void sendRuntimeMessage({
+                action: 'GEMINI_REPLY',
+                requestId,
+                sessionId: request.sessionId || null,
+                status: 'error',
+                text: 'Error: ' + ownershipError,
+                retryable: false,
+            });
+            sendResponse({ status: 'completed' });
+            return false;
+        }
         this.cancelActiveRun({ notify: true });
 
         const run = {
             request,
+            panelDocumentId,
             cancelled: false,
-            id: `sidepanel_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+            controlEpoch: request.enableBrowserControl
+                ? this.controlManager?.getControlEpoch?.()
+                : undefined,
+            controlReady: false,
+            id: requestId,
         };
         this.activeRun = run;
         console.info('[Gemini Nexus] SEND_PROMPT received', {
@@ -139,7 +171,21 @@ export class PromptHandler {
         });
 
         (async () => {
+            const isCancelled = () => this.isRunCancelled(run);
+            const onProgress = (stage) => {
+                if (isCancelled()) return;
+                // Like stream updates, follow the generating session across tab switches.
+                // Filtering by the original tab would drop watchdog heartbeats.
+                void sendRuntimeMessage({
+                    action: 'GEMINI_WEB_PROGRESS',
+                    source: 'sidepanel',
+                    requestId: run.id,
+                    sessionId: request.sessionId || null,
+                    stage,
+                });
+            };
             const onUpdate = (partialText, partialThoughts) => {
+                if (isCancelled()) return;
                 // Catch errors if receiver (UI) is closed/unavailable.
                 // Tag with source='sidepanel' + a per-run requestId so the
                 // broadcast cannot be mistaken for a toolbar quick-ask stream
@@ -163,12 +209,35 @@ export class PromptHandler {
             try {
                 if (request.sessionSnapshot) {
                     const provider = await getStoredProvider();
+                    if (isCancelled()) return;
                     if (provider === 'web') {
                         throw new Error('History editing is not supported for Gemini Web Client.');
                     }
-                    const snapshotSaved = await replaceSessionSnapshot(request.sessionSnapshot);
+                    const snapshotSaved = await replaceSessionSnapshot(
+                        request.sessionSnapshot
+                    ).catch((error) => {
+                        console.warn(
+                            '[PromptHandler] Could not commit edited conversation:',
+                            error
+                        );
+                        return false;
+                    });
+                    if (isCancelled()) return;
                     if (!snapshotSaved) {
-                        throw new Error('Could not save edited session before sending prompt.');
+                        // The stored conversation may belong to a newer edit. Never
+                        // append this unsent turn's error to that conversation.
+                        void sendRuntimeMessage({
+                            action: 'GEMINI_REPLY',
+                            requestId,
+                            sessionId: request.sessionId || null,
+                            text: chrome.i18n?.getUILanguage?.()?.startsWith('zh')
+                                ? '编辑未保存，消息未发送。请重新打开对话，查看最新记录后再编辑。'
+                                : 'Your edit could not be saved. No message was sent. Reopen the conversation to review the latest messages before editing again.',
+                            status: 'error',
+                            errorKind: 'unknown',
+                            retryable: false,
+                        });
+                        return;
                     }
                     // A history edit invalidates any previously-compressed
                     // summary (it referenced message text/indices that were
@@ -181,40 +250,41 @@ export class PromptHandler {
                     }
                 }
 
-                // AUTO-LOCK: If browser control enabled and no tab locked, lock to active tab
-                if (request.enableBrowserControl && this.controlManager) {
-                    const targetSidePanelTabId = request.sidePanelTabId || null;
-                    this.controlManager.setOwnerSidePanelTabId(targetSidePanelTabId);
-                    this.controlManager.setControlTaskTitle(
-                        getBrowserControlTaskTitle(request.text)
-                    );
-                    const currentLock = this.controlManager.getTargetTabId();
-                    if (!currentLock) {
-                        await this.controlManager.enableControl({
-                            createDefaultTab: request.hostIsTab === true && !targetSidePanelTabId,
+                if (isCancelled()) return;
+                if (request.enableBrowserControl) {
+                    const manager = this.controlManager;
+                    if (!manager) throw new Error('Browser control is unavailable.');
+                    if (ownedByAnotherPanel()) throw new Error(ownershipError);
+                    if (ownerTabId) manager.setOwnerSidePanelTabId(ownerTabId);
+                    manager.setControlTaskTitle(getBrowserControlTaskTitle(request.text));
+                    if (!manager.getTargetTabId()) {
+                        // enableControl starts a fresh epoch synchronously. Capture it
+                        // before yielding so stop/re-enable cannot revive this request.
+                        const enabling = manager.enableControl({
+                            createDefaultTab: request.hostIsTab === true && !request.sidePanelTabId,
+                            ...(request.hostIsTab === true &&
+                                request.sidePanelTabId && {
+                                    targetTabId: request.sidePanelTabId,
+                                }),
+                            isCancelled: () => run.cancelled || this.activeRun !== run,
                         });
-                        const lockedTabId = this.controlManager.getTargetTabId();
-                        if (lockedTabId) {
-                            try {
-                                const tab = await chrome.tabs.get(lockedTabId);
-                                // Notify UI to update the Tab Switcher icon so user knows which tab is locked
-                                chrome.runtime
-                                    .sendMessage({
-                                        action: 'TAB_LOCKED',
-                                        tabId: targetSidePanelTabId,
-                                        tab: toControlTabSummary(tab),
-                                    })
-                                    .catch(() => {});
-                            } catch {
-                                // 静默降级:locked tab 已关闭时跳过通知
-                            }
+                        run.controlEpoch = manager.getControlEpoch?.();
+                        if ((await enabling) === false) {
+                            if (isCancelled()) return;
+                            throw new Error(
+                                manager.lastControlError || 'Browser control could not be enabled.'
+                            );
                         }
                     }
+                    run.controlReady = true;
+                    if (isCancelled()) return;
                 }
 
-                // Build the user prompt and separate system instruction.
-                const buildResult = await this.builder.build(request);
-                const systemInstruction = buildResult.systemInstruction;
+                // Keep callbacks out of serialized provider requests and history.
+                const options = { controlEpoch: run.controlEpoch, isCancelled };
+                const buildResult = await this.builder.build(request, options);
+                if (isCancelled()) return;
+                let systemInstruction = buildResult.systemInstruction;
                 let currentPromptText = buildResult.userPrompt;
                 let currentHistoryText = request.text;
                 const continuationLanguage = detectPromptLanguage(request.text);
@@ -252,7 +322,8 @@ export class PromptHandler {
                             files: currentFiles,
                         },
                         onUpdate,
-                        'prompt'
+                        'prompt',
+                        onProgress
                     );
                     console.info('[Gemini Nexus] Model turn end', {
                         runId: run.id,
@@ -267,7 +338,7 @@ export class PromptHandler {
                     if (!result || result.status !== 'success') {
                         // If error, notify UI and break loop
                         if (result) {
-                            chrome.runtime.sendMessage(result).catch(() => {});
+                            void sendRuntimeMessage({ ...result, requestId });
                             // Persist error rows so reload/history export matches what
                             // the user saw (UI already saved the optimistic user message).
                             await this.persistTerminalError(request, result);
@@ -280,7 +351,7 @@ export class PromptHandler {
                         request,
                         loopCount,
                         toolExecutor: this.toolExecutor,
-                        onUpdate,
+                        options,
                     });
                     console.info('[Gemini Nexus] Tool parse', {
                         runId: run.id,
@@ -301,6 +372,8 @@ export class PromptHandler {
                             status: toolResult.status,
                             durationMs: toolResult.durationMs,
                         });
+                        systemInstruction =
+                            buildResult.continuationSystemInstruction ?? systemInstruction;
                         // Feed tool output back to the model and continue the loop.
                         loopCount++;
                         const allToolFiles = getToolResultsFiles(
@@ -317,7 +390,9 @@ export class PromptHandler {
                                 officialFunctionResponseBatchId: mutableBatchId,
                             },
                             controlManager: this.controlManager,
+                            options,
                         });
+                        if (isCancelled()) break;
 
                         const isOfficialFunctionResponse =
                             Array.isArray(toolResult.officialResponseParts) &&
@@ -347,13 +422,14 @@ export class PromptHandler {
                             loopCount,
                             pendingNativeCalls,
                             sendRuntimeMessage,
+                            isCancelled,
                         });
+                        if (isCancelled()) break;
                         if (persistedHistoryText !== null) {
                             currentHistoryText = persistedHistoryText;
                         }
 
                         if (isOfficialFunctionResponse) {
-                            currentFiles = [];
                             mutableOfficialParts = nextToolResult.officialResponseParts;
                             mutableBatchId = nextToolResult.officialResponseBatchId;
                         } else {
@@ -424,7 +500,9 @@ export class PromptHandler {
                                 runId: run.id,
                                 status: result?.status || 'success',
                             });
-                            chrome.runtime.sendMessage({ ...result, historySaved }).catch(() => {});
+                            chrome.runtime
+                                .sendMessage({ ...result, requestId, historySaved })
+                                .catch(() => {});
                             keepLooping = false;
                         }
                     }
@@ -432,20 +510,23 @@ export class PromptHandler {
             } catch (error) {
                 console.error('Prompt loop error:', error);
                 if (!this.isRunCancelled(run)) {
-                    const { kind: errorKind, retryable } = classifyProviderError(error);
                     const errorResult = {
                         action: 'GEMINI_REPLY',
+                        requestId,
                         sessionId: request.sessionId || null,
                         text: 'Error: ' + error.message,
                         status: 'error',
-                        errorKind,
-                        retryable,
+                        ...providerErrorDetails(error),
                     };
                     chrome.runtime.sendMessage(errorResult).catch(() => {});
                     await this.persistTerminalError(request, errorResult);
                 }
             } finally {
                 if (this.activeRun === run) {
+                    // Explicit cancellation and supersession already notify the UI.
+                    if (!run.cancelled && isCancelled()) {
+                        void sendRuntimeMessage(this.createCancellationReply(request));
+                    }
                     this.activeRun = null;
                 }
                 sendResponse({ status: 'completed' });
@@ -470,6 +551,7 @@ export class PromptHandler {
                 sources: null,
                 images: null,
                 suppressCopy: true,
+                ...(result.webSent === true && { webSent: true, retryable: false }),
                 context: result.context || null,
             });
         } catch (error) {

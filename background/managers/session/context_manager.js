@@ -1,7 +1,11 @@
 import { sendOfficialMessage } from '../../../services/providers/official.js';
 import { sendOpenAIMessage } from '../../../services/providers/openai_compatible.js';
-import { sendAnthropicMessage } from '../../../services/providers/anthropic.js';
-import { DEFAULT_OPENAI_MODEL } from '../../../shared/config/constants.js';
+import { createDedicatedRequest, createOpenAIConfig } from './api_request_config.js';
+import {
+    DEFAULT_CONTEXT_MODE,
+    DEFAULT_OPENAI_MODEL,
+    normalizeContextRecentTurns,
+} from '../../../shared/config/constants.js';
 import {
     estimateHistoryTokens,
     estimateMessageTokens,
@@ -13,11 +17,7 @@ import { resolveContextWindow } from './context_window_resolver.js';
 import { describeMessageAttachmentMarkers } from '../../../shared/attachments/index.js';
 import { isToolOutputText } from '../../../shared/text/tool_call_text.js';
 import {
-    createDedicatedApiChatPayload,
     getDedicatedApiDefaultModel,
-    getDedicatedApiHeaders,
-    getDedicatedApiProviderConfig,
-    getDedicatedApiReasoningEffort,
     getDedicatedApiRuntimeSettings,
     isDedicatedApiProvider,
 } from '../../../shared/settings/dedicated_providers.js';
@@ -63,6 +63,10 @@ Keep durable information only:
 Discard small talk, duplicate details, transient wording, and anything already obsolete.
 Return only the updated hidden history message. Use the user's language when possible.`;
 
+function normalizeContextMode(mode) {
+    return mode === 'recent' ? 'recent' : DEFAULT_CONTEXT_MODE;
+}
+
 function isHiddenCompressedMessage(message) {
     return (
         typeof message?.text === 'string' &&
@@ -78,8 +82,7 @@ function isOfficialFunctionResponseMessage(message) {
     return (
         message?.role === 'user' &&
         message?.officialContent?.role === 'user' &&
-        Array.isArray(message.officialContent.parts) &&
-        message.officialContent.parts.some((part) => part?.functionResponse)
+        hasOfficialFunctionResponseParts(message.officialContent.parts)
     );
 }
 
@@ -87,7 +90,7 @@ function hasOfficialFunctionResponseParts(parts) {
     return Array.isArray(parts) && parts.some((part) => part?.functionResponse);
 }
 
-// If the recent-turn slice would START with a tool-output (or official
+// If a token-budget slice would START with a tool-output (or official
 // function-response) message, that message is an orphaned result: its
 // originating tool-call (the preceding AI message) was dropped by the trim,
 // so a provider that pairs functionCall/functionResponse (Gemini API) or
@@ -109,6 +112,40 @@ function snapCutoffToPreserveToolPairing(messages, cutoffIndex) {
     return adjusted;
 }
 
+function isConversationUserTurn(message) {
+    return (
+        message?.role === 'user' &&
+        !isToolOutputMessage(message) &&
+        !isHiddenCompressedMessage(message) &&
+        !isOfficialFunctionResponseMessage(message)
+    );
+}
+
+// The same user-turn boundary drives recent mode and the compression threshold.
+// Index zero means the threshold was reached exactly. A negative index means
+// there are fewer than the requested number of turns.
+function findRecentTurnStart(messages, recentTurns) {
+    let userTurns = 0;
+    for (let index = messages.length - 1; index >= 0; index--) {
+        if (!isConversationUserTurn(messages[index])) continue;
+        userTurns++;
+        if (userTurns === recentTurns) return index;
+    }
+    return -1;
+}
+
+function recentHistory(messages, start) {
+    let cutoff = Math.max(0, start);
+    // A truncated transcript may start with a result whose tool call is missing.
+    while (
+        isToolOutputMessage(messages[cutoff]) ||
+        isOfficialFunctionResponseMessage(messages[cutoff])
+    ) {
+        cutoff++;
+    }
+    return cutoff ? messages.slice(cutoff) : messages;
+}
+
 function getSummaryBoundary(summary, historyLength) {
     if (!summary?.text || !Number.isInteger(summary.sourceMessageCount)) return 0;
     if (summary.sourceMessageCount <= 0 || summary.sourceMessageCount > historyLength) return 0;
@@ -128,14 +165,9 @@ function describeAttachments(message) {
     return markers.length > 0 ? ` ${markers.join(' ')}` : '';
 }
 
-// Approximate byte cost of a message's binary attachments (base64 length).
-// Summary compression previously dropped attachment payloads entirely,
-// keeping only a short "[3 image attachment(s)]" marker. That marker is ~30
-// chars, so it passed the transcript char budget while the real payload
-// (potentially megabytes of base64) was silently lost from the compressed
-// history. Counting the payload size lets the budget reflect true cost so a
-// single large attachment does not get elided as if it were free.
-function estimateAttachmentBytes(message) {
+// Only attachment markers enter the prompt. Charge their encoded payloads to
+// the transcript budget as well, including the legacy single-image field.
+function countAttachmentCharacters(message) {
     let total = 0;
     const collect = (value) => {
         if (typeof value === 'string' && value.length > 0) total += value.length;
@@ -145,7 +177,6 @@ function estimateAttachmentBytes(message) {
         }
     };
     collect(message?.attachments);
-    // Legacy single-image field
     if (Array.isArray(message?.image)) {
         message.image.forEach((entry) => collect(entry?.base64 || entry));
     } else if (typeof message?.image === 'string') {
@@ -172,7 +203,7 @@ function formatMessagesForSummary(messages) {
         // payload bytes, so a large image attachment is not elided as if it
         // were free (the marker alone is ~30 chars). Without this, the char
         // budget was satisfied while the actual base64 payload was dropped.
-        const attachmentBytes = estimateAttachmentBytes(message);
+        const attachmentBytes = countAttachmentCharacters(message);
         const cost = line.length + attachmentBytes;
         // The newest message is always included (even over budget) so a summary
         // is never produced from an empty transcript.
@@ -199,49 +230,24 @@ function normalizeCompressedMessageText(text) {
     return value;
 }
 
-function buildHiddenCompressedMessage(text, preservedToolMetadata = {}) {
+function buildHiddenCompressedMessage(text, lastResponse) {
     const value = normalizeCompressedMessageText(text);
     const message = {
         role: HIDDEN_COMPRESSED_MESSAGE_ROLE,
         text: `${HIDDEN_COMPRESSED_MESSAGE_PREFIX}${value}`,
     };
-    // Carry over official function-response batch linkage when the compressed
-    // history covers a turn that produced tool output. Without this, the
-    // compressed wrapper is a plain user message and any later
-    // `request.officialUserParts` referencing the same batchId has no
-    // matching entry in the history the provider sees, breaking function-call
-    // pairing (Gemini API functionResponse must align with a prior
-    // functionCall in the same contents array).
-    if (preservedToolMetadata.officialFunctionResponseBatchId) {
-        message.officialFunctionResponseBatchId =
-            preservedToolMetadata.officialFunctionResponseBatchId;
+    if (lastResponse.officialFunctionResponseBatchId) {
+        message.officialFunctionResponseBatchId = lastResponse.officialFunctionResponseBatchId;
     }
-    if (
-        preservedToolMetadata.officialContent &&
-        preservedToolMetadata.officialContent.role === 'user' &&
-        Array.isArray(preservedToolMetadata.officialContent.parts)
-    ) {
-        message.officialContent = preservedToolMetadata.officialContent;
+    if (lastResponse.officialContent) {
+        message.officialContent = lastResponse.officialContent;
     }
     return message;
 }
 
-// Collect tool-response metadata from the messages being compressed so the
-// compressed wrapper can preserve batch linkage. Returns the metadata from the
-// last tool-output / function-response message in the range (the one closest
-// to the tail), since that is the linkage a subsequent request would resume.
-function collectPreservedToolMetadata(messages) {
-    if (!Array.isArray(messages) || messages.length === 0) return {};
-    for (let i = messages.length - 1; i >= 0; i--) {
-        const message = messages[i];
-        if (isOfficialFunctionResponseMessage(message)) {
-            return {
-                officialFunctionResponseBatchId: message.officialFunctionResponseBatchId,
-                officialContent: message.officialContent,
-            };
-        }
-    }
-    return {};
+// Only the most recent batch can be resumed by the next provider request.
+function latestFunctionResponse(messages) {
+    return messages.findLast(isOfficialFunctionResponseMessage) || {};
 }
 
 function buildCompressionPrompt(messages) {
@@ -273,94 +279,51 @@ async function generateCompressedMessage(compressionPrompt, settings, signal) {
         return response.text;
     }
 
-    if (settings.provider === 'openai') {
-        const configuredModel =
-            settings.openaiModel?.split(',')?.[0]?.trim() || settings.openaiModel;
-        const targetModel =
-            settings.summaryModel && settings.summaryModel !== DEFAULT_OPENAI_MODEL
-                ? settings.summaryModel
-                : configuredModel;
-        const response = await sendOpenAIMessage(
-            compressionPrompt,
-            COMPRESSION_SYSTEM_PROMPT,
-            [],
-            {
-                baseUrl: settings.openaiBaseUrl,
-                apiKey: settings.openaiApiKey,
-                model: targetModel,
-                reasoningEffort: settings.openaiThinkingLevel,
-                useResponsesApi: settings.openaiUseResponsesApi === true,
-            },
-            [],
-            signal,
-            noop
-        );
-        return response.text;
-    }
-
-    if (isDedicatedApiProvider(settings.provider)) {
-        const providerSettings = getDedicatedApiRuntimeSettings(settings, settings.provider);
-        const providerConfig = getDedicatedApiProviderConfig(settings.provider);
-        const configuredModel = providerSettings?.model?.split(',')?.[0]?.trim();
-        const targetModel =
-            settings.summaryModel ||
-            configuredModel ||
-            getDedicatedApiDefaultModel(settings.provider);
-
-        if (providerConfig?.transport === 'anthropic-messages') {
-            const response = await sendAnthropicMessage(
-                compressionPrompt,
-                COMPRESSION_SYSTEM_PROMPT,
-                [],
-                {
-                    baseUrl: providerSettings.baseUrl,
-                    apiKey: providerSettings.apiKey,
-                    model: targetModel,
-                    thinkingLevel: providerSettings.thinkingLevel,
-                },
-                [],
-                signal,
-                noop
-            );
-            return response.text;
-        }
-
-        const response = await sendOpenAIMessage(
-            compressionPrompt,
-            COMPRESSION_SYSTEM_PROMPT,
-            [],
-            {
-                baseUrl: providerSettings.baseUrl,
-                apiKey: providerSettings.apiKey,
-                model: targetModel,
-                reasoningEffort: getDedicatedApiReasoningEffort(
-                    settings.provider,
-                    providerSettings.thinkingLevel
-                ),
-                useResponsesApi: providerConfig?.transport === 'openai-responses',
-                chatPayload: createDedicatedApiChatPayload(settings.provider, providerSettings),
-                headers: getDedicatedApiHeaders(settings.provider),
-            },
-            [],
-            signal,
-            noop
-        );
-        return response.text;
-    }
-
-    return '';
+    const request = getSummaryRequest(settings);
+    if (!request) return '';
+    const response = await request.sendMessage(
+        compressionPrompt,
+        COMPRESSION_SYSTEM_PROMPT,
+        [],
+        request.config,
+        [],
+        signal,
+        noop
+    );
+    return response.text;
 }
 
-async function resolveCompressedMessage(
+function getSummaryRequest(settings) {
+    const { provider, summaryModel } = settings;
+    if (provider === 'openai') {
+        const configuredModel =
+            settings.openaiModel?.split(',')?.[0]?.trim() || settings.openaiModel;
+        const model =
+            summaryModel && summaryModel !== DEFAULT_OPENAI_MODEL ? summaryModel : configuredModel;
+        return { sendMessage: sendOpenAIMessage, config: createOpenAIConfig(settings, model) };
+    }
+    if (!isDedicatedApiProvider(provider)) return null;
+    const providerSettings = getDedicatedApiRuntimeSettings(settings, provider);
+    const model =
+        summaryModel ||
+        providerSettings.model?.split(',')?.[0]?.trim() ||
+        getDedicatedApiDefaultModel(provider);
+    return createDedicatedRequest(providerSettings, model);
+}
+
+async function resolveCompressedMessage({
     sessionId,
     messagesToCompress,
     sourceMessageCount,
     settings,
+    recentTurns,
     signal,
     onStatus,
-    existingSummary = null
-) {
+    existingSummary,
+}) {
+    // Another request may have saved a matching summary since our initial read.
     const existing = existingSummary || (await getSessionContextSummary(sessionId));
+    signal?.throwIfAborted();
     if (existing?.text && existing.sourceMessageCount === sourceMessageCount) {
         const normalizedText = normalizeCompressedMessageText(existing.text);
         if (sessionId && normalizedText !== existing.text) {
@@ -372,18 +335,14 @@ async function resolveCompressedMessage(
         return normalizedText;
     }
 
-    if (!Array.isArray(messagesToCompress) || messagesToCompress.length === 0) {
-        return existing?.text || '';
-    }
-
     const compressionPrompt = buildCompressionPrompt(messagesToCompress);
-    onStatus?.('compressing');
+    onStatus?.('compressing', { recentTurns });
 
     const text = normalizeCompressedMessageText(
         await generateCompressedMessage(compressionPrompt, settings, signal)
     );
+    signal?.throwIfAborted();
     if (!text) {
-        onStatus?.('compression_failed');
         throw new Error('Compression returned an empty response.');
     }
 
@@ -398,7 +357,8 @@ async function resolveCompressedMessage(
         clearCompressionFailure(sessionId);
     }
 
-    onStatus?.('compressed');
+    signal?.throwIfAborted();
+    onStatus?.('compressed', { recentTurns });
 
     return text;
 }
@@ -438,21 +398,18 @@ function trimHistoryToTokenBudget(messages, triggerTokens, overheadTokens = 0) {
 
 export async function prepareManagedContext(request, settings, history, signal, onStatus = null) {
     const sourceHistory = Array.isArray(history) ? history : [];
-    if (settings.provider === 'web' || sourceHistory.length === 0) {
-        return {
-            history: sourceHistory,
-            systemInstruction: request.systemInstruction || '',
-        };
+    const systemInstruction = request.systemInstruction || '';
+    const sendingFunctionResults =
+        settings.provider === 'official' &&
+        hasOfficialFunctionResponseParts(request.officialUserParts);
+    if (settings.provider === 'web' || !sourceHistory.length || sendingFunctionResults) {
+        return { history: sourceHistory, systemInstruction };
     }
 
-    if (
-        settings.provider === 'official' &&
-        hasOfficialFunctionResponseParts(request.officialUserParts)
-    ) {
-        return {
-            history: sourceHistory,
-            systemInstruction: request.systemInstruction || '',
-        };
+    const recentTurns = normalizeContextRecentTurns(settings.contextRecentTurns);
+    if (normalizeContextMode(settings.contextMode) === 'recent') {
+        const start = findRecentTurnStart(sourceHistory, recentTurns);
+        return { history: recentHistory(sourceHistory, start), systemInstruction };
     }
 
     const contextInfo = await withTimeout(
@@ -467,72 +424,60 @@ export async function prepareManagedContext(request, settings, history, signal, 
     );
     const budget = getAutoCompactBudget(contextInfo.tokens);
     const overheadTokens =
-        estimateTextTokens(request.systemInstruction || '') +
-        estimateTextTokens(request.text || '');
+        estimateTextTokens(systemInstruction) + estimateTextTokens(request.text || '');
     const estimateTokens = (messages) => estimateHistoryTokens(messages) + overheadTokens;
 
-    const existingSummary = await getSessionContextSummary(request.sessionId);
-    const existingBoundary = getSummaryBoundary(existingSummary, sourceHistory.length);
+    const existing = await getSessionContextSummary(request.sessionId);
+    const boundary = getSummaryBoundary(existing, sourceHistory.length);
+    const tail = boundary ? sourceHistory.slice(boundary) : sourceHistory;
 
-    let currentHistory = sourceHistory;
-    if (existingBoundary > 0) {
-        const tailHistory = sourceHistory.slice(existingBoundary);
-        // Preserve tool-response batch linkage from the tail so the compressed
-        // wrapper stays a valid function-response entry for providers that
-        // pair functionCall/functionResponse (Gemini API).
-        const hiddenHistory = buildHiddenCompressedMessage(
-            existingSummary.text,
-            collectPreservedToolMetadata(tailHistory)
-        );
-        currentHistory = [hiddenHistory, ...tailHistory];
+    // The stored transcript stays intact. Only the provider sees a summary
+    // followed by the messages that have arrived since it was written.
+    const lastResponse = latestFunctionResponse(tail);
+    const messagesToCompress = boundary
+        ? [buildHiddenCompressedMessage(existing.text, lastResponse), ...tail]
+        : sourceHistory;
+    const recentStart = findRecentTurnStart(tail, recentTurns);
+    const overBudget = estimateTokens(messagesToCompress) > budget.triggerTokens;
+
+    if (recentStart < 0 && !overBudget) {
+        return { history: messagesToCompress, systemInstruction };
     }
 
-    if (estimateTokens(currentHistory) <= budget.triggerTokens) {
-        return {
-            history: currentHistory,
-            systemInstruction: request.systemInstruction || '',
-        };
-    }
+    const fallbackHistory = () =>
+        boundary
+            ? messagesToCompress
+            : recentStart >= 0
+              ? recentHistory(sourceHistory, recentStart)
+              : trimHistoryToTokenBudget(sourceHistory, budget.triggerTokens, overheadTokens);
 
     if (isCompressionCoolingDown(request.sessionId)) {
-        return {
-            history: trimHistoryToTokenBudget(sourceHistory, budget.triggerTokens, overheadTokens),
-            systemInstruction: request.systemInstruction || '',
-        };
+        return { history: fallbackHistory(), systemInstruction };
     }
 
     try {
-        const compressedText = await resolveCompressedMessage(
-            request.sessionId,
-            currentHistory,
-            sourceHistory.length,
-            {
-                ...settings,
-                summaryModel: request.model,
-            },
+        const text = await resolveCompressedMessage({
+            sessionId: request.sessionId,
+            messagesToCompress,
+            sourceMessageCount: sourceHistory.length,
+            settings: { ...settings, summaryModel: request.model },
+            recentTurns,
             signal,
             onStatus,
-            existingSummary
-        );
-        return {
-            history: [
-                buildHiddenCompressedMessage(
-                    compressedText,
-                    collectPreservedToolMetadata(currentHistory)
-                ),
-            ],
-            systemInstruction: request.systemInstruction || '',
-        };
+            existingSummary: boundary ? existing : null,
+        });
+        return { history: [buildHiddenCompressedMessage(text, lastResponse)], systemInstruction };
     } catch (error) {
-        console.warn(
-            '[Gemini Nexus] Failed to compress history, falling back to a token-budget trim:',
-            error
-        );
+        signal?.throwIfAborted();
+        if (error?.name === 'AbortError') throw error;
+        const warning = boundary
+            ? '[Gemini Nexus] Failed to compress hidden history and tail, falling back to existing hidden history and unsummarized tail:'
+            : recentStart >= 0
+              ? '[Gemini Nexus] Failed to compress history, falling back to recent turns:'
+              : '[Gemini Nexus] Failed to compress history, falling back to a token-budget trim:';
+        console.warn(warning, error);
         markCompressionFailure(request.sessionId);
-        onStatus?.('compression_failed');
-        return {
-            history: trimHistoryToTokenBudget(sourceHistory, budget.triggerTokens, overheadTokens),
-            systemInstruction: request.systemInstruction || '',
-        };
+        onStatus?.('compression_failed', { recentTurns });
+        return { history: fallbackHistory(), systemInstruction };
     }
 }

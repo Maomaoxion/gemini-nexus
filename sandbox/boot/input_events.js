@@ -2,104 +2,29 @@ import { resizeSelectToSelectedOption } from '../ui/model_select_width.js';
 import { initModelPicker, syncModelPicker } from '../ui/model_picker.js';
 import { t } from '../core/i18n.js';
 
-const IME_PROCESS_KEY_CODE = 229;
-const ACTIVE_MODAL_SELECTOR = [
-    '.settings-modal.visible',
-    '.settings-page.visible',
-    '.image-viewer.visible',
-    '[role="dialog"].visible',
-    '[aria-modal="true"].visible',
-].join(', ');
+import {
+    hasActiveModal,
+    isEditableTarget,
+    isImeEvent,
+    insertTextAtCursor,
+} from '../core/input_helpers.js';
 
 // Overlays that should consume Escape before canceling generation.
 const DISMISSIBLE_OVERLAY_SELECTOR = [
-    ACTIVE_MODAL_SELECTOR,
     '.msg.editing',
     '.history-item.menu-open',
     '.history-group.menu-open',
     '#capture-menu:not([hidden])',
-    '#tools-more-menu:not([hidden])',
     '#model-picker-menu:not([hidden])',
     '#collapsed-recent-popover:not([hidden])',
 ].join(', ');
 
-function isEditableTarget(target) {
-    if (!target || target.nodeType !== Node.ELEMENT_NODE) return false;
-
-    const element = target;
-    const tagName = element.tagName;
-
-    if (tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT') {
-        return true;
-    }
-
-    if (element.isContentEditable) {
-        return true;
-    }
-
-    return Boolean(
-        element.closest?.(
-            '[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]'
-        )
-    );
-}
-
-function isImeEvent(keyEvent) {
-    return (
-        keyEvent.isComposing ||
-        keyEvent.key === 'Process' ||
-        keyEvent.keyCode === IME_PROCESS_KEY_CODE ||
-        keyEvent.which === IME_PROCESS_KEY_CODE
-    );
-}
-
-function hasActiveModal() {
-    return Boolean(document.querySelector(ACTIVE_MODAL_SELECTOR));
-}
-
-function hasDismissibleOverlay() {
-    return Boolean(document.querySelector(DISMISSIBLE_OVERLAY_SELECTOR));
-}
-
-/** Model cycling focus target helper (prompt or model picker wrapper). */
-function isModelCycleFocusTarget(target) {
-    if (!target || target.nodeType !== Node.ELEMENT_NODE) return false;
-    if (target.id === 'prompt') return true;
-    return Boolean(target.closest?.('.model-select-wrapper'));
-}
-
-function focusInputAtEnd(inputFn, delayMs = 0) {
+function focusInputAtEnd(inputFn) {
     if (!inputFn) return;
-
-    const focusNow = () => {
-        inputFn.focus();
-        const textLength = inputFn.value.length;
-        inputFn.setSelectionRange?.(textLength, textLength);
-        inputFn.scrollTop = inputFn.scrollHeight;
-    };
-
-    if (delayMs > 0) {
-        setTimeout(focusNow, delayMs);
-        return;
-    }
-
-    focusNow();
-}
-
-function insertTextAtCursor(inputFn, text) {
-    if (!inputFn || !text) return;
-
-    const startPos =
-        typeof inputFn.selectionStart === 'number' ? inputFn.selectionStart : inputFn.value.length;
-    const endPos = typeof inputFn.selectionEnd === 'number' ? inputFn.selectionEnd : startPos;
-
-    inputFn.value =
-        inputFn.value.slice(0, startPos) + text + inputFn.value.slice(endPos, inputFn.value.length);
-
-    const nextPosition = startPos + text.length;
-    inputFn.setSelectionRange?.(nextPosition, nextPosition);
-    inputFn.dispatchEvent(new Event('input', { bubbles: true }));
     inputFn.focus();
+    const textLength = inputFn.value.length;
+    inputFn.setSelectionRange?.(textLength, textLength);
+    inputFn.scrollTop = inputFn.scrollHeight;
 }
 
 function appendTypedKey(inputFn, key) {
@@ -149,7 +74,7 @@ function bindModelSelect(app, ui, setResizeRef, inputFn) {
             app.handleModelChange(changeEvent.target.value);
             modelPicker?.sync();
             resizeModelSelect();
-            focusInputAtEnd(inputFn, 50);
+            focusInputAtEnd(inputFn);
         };
 
         modelSelect.addEventListener('change', handleModelChange);
@@ -160,23 +85,36 @@ function bindModelSelect(app, ui, setResizeRef, inputFn) {
     return { modelSelect, cleanup };
 }
 
-function cycleModelSelect(modelSelect, keyEvent, inputFn) {
+function cycleModelSelect(modelSelect, keyEvent) {
     if (!modelSelect || modelSelect.length === 0) return;
     const direction = keyEvent.shiftKey ? -1 : 1;
-    const newIndex =
-        (modelSelect.selectedIndex + direction + modelSelect.length) % modelSelect.length;
-    modelSelect.selectedIndex = newIndex;
-    modelSelect.dispatchEvent(new Event('change', { bubbles: true }));
-    focusInputAtEnd(inputFn, 50);
+    const { selectedIndex, length } = modelSelect;
+    for (let step = 1; step < length; step++) {
+        const index = (selectedIndex + step * direction + length) % length;
+        if (modelSelect.options[index].disabled) continue;
+        modelSelect.selectedIndex = index;
+        modelSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        return;
+    }
 }
 
-function tryCancelGeneration(app, keyEvent) {
-    if (!app.isGenerating || hasDismissibleOverlay()) {
-        return false;
+function getShortcutButton(event, key) {
+    const primary = event.ctrlKey || event.metaKey;
+    const alt = event.altKey && !primary && !event.shiftKey;
+    if ((alt && key === 'n') || (primary && !event.altKey && event.shiftKey && key === 'o')) {
+        return (
+            document.getElementById('new-chat-header-btn') ||
+            document.getElementById('new-chat-sidebar-btn') ||
+            document.getElementById('collapsed-new-chat-btn')
+        );
     }
-    keyEvent.preventDefault();
-    app.handleCancel();
-    return true;
+    if (!alt) return;
+    if (key === 't') {
+        const toggle = document.getElementById('web-thinking-toggle');
+        if (toggle && !toggle.hidden) return toggle;
+    }
+    if (key === 'h') return document.getElementById('history-toggle');
+    if (key === 's') return document.getElementById('snip-btn');
 }
 
 // Enter never cancels a running reply, so it must not look like it sent
@@ -202,67 +140,16 @@ export function bindInputEvents(app, ui, setResizeRef) {
     const cleanupHandlers = [cleanupModelSelect];
 
     if (inputFn && sendBtn) {
-        const handleInputKeyDown = (keyEvent) => {
-            if (isImeEvent(keyEvent)) {
-                return;
-            }
-
-            if ((keyEvent.ctrlKey || keyEvent.metaKey) && keyEvent.key.toLowerCase() === 'm') {
-                keyEvent.preventDefault();
-                cycleModelSelect(modelSelect, keyEvent, inputFn);
-                return;
-            }
-
-            if (keyEvent.key === 'Escape') {
-                tryCancelGeneration(app, keyEvent);
-                return;
-            }
-
-            if (keyEvent.key === 'Enter' && !keyEvent.shiftKey) {
-                keyEvent.preventDefault();
-                // Generation in progress: Stop is the send button, but Enter must
-                // not cancel — users often press Enter while drafting the next turn.
-                if (app.isGenerating) {
-                    showSendWhileGeneratingHint(app, ui);
-                    return;
-                }
-                sendBtn.click();
-                return;
-            }
-
-            // Shift+Enter inserts a newline so users can write multi-line
-            // prompts. The input is a <textarea> (footer template), which
-            // supports newlines natively; we just must NOT preventDefault on
-            // Shift+Enter (the earlier guard only handled plain Enter, so
-            // Shift+Enter already fell through to the browser's default — but
-            // only because there was no conflicting handler. Make the intent
-            // explicit so future handlers can't accidentally swallow it.
-            if (keyEvent.key === 'Enter' && keyEvent.shiftKey) {
-                // Let the browser insert the newline natively.
-                return;
-            }
-        };
-
         const handleSendClick = () => {
             if (app.isGenerating) {
-                // Stop path. A draft in the composer means the click is really
-                // "send this instead of the running reply": stop the current run
-                // and continue to the send below. Without a draft it stays a
-                // plain Stop — a swallowed click reads as a broken send button.
-                const text = (ui?.inputFn || inputFn)?.value?.trim?.() || '';
-                const hasFiles =
-                    typeof app.imageManager?.getFiles === 'function'
-                        ? app.imageManager.getFiles().length > 0
-                        : false;
+                // Stop never submits an unfinished follow-up, even after a long pause.
                 app.handleCancel();
-                if (!text && !hasFiles) return;
+                return;
             }
             app.handleSendMessage();
         };
 
-        inputFn.addEventListener('keydown', handleInputKeyDown);
         sendBtn.addEventListener('click', handleSendClick);
-        cleanupHandlers.push(() => inputFn.removeEventListener('keydown', handleInputKeyDown));
         cleanupHandlers.push(() => sendBtn.removeEventListener('click', handleSendClick));
     }
 
@@ -272,8 +159,9 @@ export function bindInputEvents(app, ui, setResizeRef) {
     if (uploadBtn && imageInput) {
         const handleUploadKeyDown = (keyEvent) => {
             if (keyEvent.key !== 'Enter' && keyEvent.key !== ' ') return;
+            if (keyEvent.defaultPrevented || isImeEvent(keyEvent) || hasActiveModal()) return;
             keyEvent.preventDefault();
-            imageInput.click();
+            if (!keyEvent.repeat) imageInput.click();
         };
         uploadBtn.addEventListener('keydown', handleUploadKeyDown);
         cleanupHandlers.push(() => uploadBtn.removeEventListener('keydown', handleUploadKeyDown));
@@ -304,111 +192,80 @@ export function bindInputEvents(app, ui, setResizeRef) {
     };
 
     const handleGlobalKeyDown = (keyEvent) => {
-        if (keyEvent.defaultPrevented) {
-            return;
-        }
+        if (keyEvent.defaultPrevented || isImeEvent(keyEvent) || hasActiveModal()) return;
+        const inPrompt = keyEvent.target === inputFn;
+        if (!inPrompt && isEditableTarget(keyEvent.target)) return;
 
-        if (isImeEvent(keyEvent)) {
-            return;
-        }
-
-        if (hasActiveModal()) {
-            return;
-        }
-
-        if ((keyEvent.ctrlKey || keyEvent.metaKey) && keyEvent.key.toLowerCase() === 'p') {
+        if (inPrompt && sendBtn && keyEvent.key === 'Enter' && !keyEvent.shiftKey) {
+            // Enter while drafting a follow-up must not activate the Stop button.
             keyEvent.preventDefault();
-            focusInputAtEnd(inputFn);
-            return;
-        }
-
-        if (
-            (keyEvent.altKey &&
-                !keyEvent.ctrlKey &&
-                !keyEvent.metaKey &&
-                keyEvent.key.toLowerCase() === 'n') ||
-            ((keyEvent.ctrlKey || keyEvent.metaKey) &&
-                keyEvent.shiftKey &&
-                keyEvent.key.toLowerCase() === 'o')
-        ) {
-            keyEvent.preventDefault();
-            const newChatBtn =
-                document.getElementById('new-chat-composer-btn') ||
-                document.getElementById('new-chat-sidebar-btn') ||
-                document.getElementById('collapsed-new-chat-btn');
-            newChatBtn?.click?.();
-            return;
-        }
-
-        if (
-            keyEvent.altKey &&
-            !keyEvent.ctrlKey &&
-            !keyEvent.metaKey &&
-            keyEvent.key.toLowerCase() === 't'
-        ) {
-            if (typeof ui?.cycleThinkingLevel === 'function') {
-                keyEvent.preventDefault();
-                ui.cycleThinkingLevel();
+            if (app.isGenerating) {
+                showSendWhileGeneratingHint(app, ui);
                 return;
             }
-        }
-
-        if (
-            keyEvent.altKey &&
-            !keyEvent.ctrlKey &&
-            !keyEvent.metaKey &&
-            keyEvent.key.toLowerCase() === 'h'
-        ) {
-            keyEvent.preventDefault();
-            const historyToggle = document.getElementById('history-toggle');
-            historyToggle?.click?.();
+            if (!keyEvent.repeat) sendBtn.click();
             return;
         }
-
-        if (
-            keyEvent.altKey &&
-            !keyEvent.ctrlKey &&
-            !keyEvent.metaKey &&
-            !keyEvent.shiftKey &&
-            keyEvent.key.toLowerCase() === 's'
-        ) {
-            keyEvent.preventDefault();
-            const snipBtn = document.getElementById('snip-btn');
-            snipBtn?.click?.();
-            return;
-        }
-
-        if (
-            (keyEvent.ctrlKey || keyEvent.metaKey) &&
-            !keyEvent.altKey &&
-            !keyEvent.shiftKey &&
-            keyEvent.key.toLowerCase() === 'm'
-        ) {
-            if (!isEditableTarget(keyEvent.target) || keyEvent.target?.id === 'prompt') {
-                keyEvent.preventDefault();
-                cycleModelSelect(modelSelect, keyEvent, inputFn);
-                return;
-            }
-        }
-
         if (keyEvent.key === 'Escape') {
-            tryCancelGeneration(app, keyEvent);
+            if (
+                app.isGenerating &&
+                !keyEvent.repeat &&
+                !document.querySelector(DISMISSIBLE_OVERLAY_SELECTOR)
+            ) {
+                keyEvent.preventDefault();
+                app.handleCancel();
+            }
             return;
         }
 
-        // Tab cycles models only when focused directly on the model picker trigger/native select
+        // Option on macOS produces symbols such as † for the physical T key.
+        if (inPrompt && keyEvent.key === 'Dead') return;
+        const key =
+            keyEvent.altKey && /^Key[A-Z]$/.test(keyEvent.code)
+                ? keyEvent.code.slice(3).toLowerCase()
+                : keyEvent.key.toLowerCase();
+        if ((keyEvent.ctrlKey || keyEvent.metaKey) && !keyEvent.altKey) {
+            if (key === 'p' && !keyEvent.shiftKey) {
+                keyEvent.preventDefault();
+                if (!keyEvent.repeat) focusInputAtEnd(inputFn);
+                return;
+            }
+            if (key === 'm') {
+                keyEvent.preventDefault();
+                if (!keyEvent.repeat) cycleModelSelect(modelSelect, keyEvent);
+                return;
+            }
+        }
+        const button = getShortcutButton(keyEvent, key);
+        if (button) {
+            keyEvent.preventDefault();
+            if (!keyEvent.repeat) button.click();
+            return;
+        }
+        // Local thinking-level control when the Web thinking toggle is not
+        // available for the active provider/model.
         if (
-            keyEvent.key === 'Tab' &&
-            isModelCycleFocusTarget(keyEvent.target) &&
-            keyEvent.target?.id !== 'prompt'
+            key === 't' &&
+            keyEvent.altKey &&
+            !keyEvent.ctrlKey &&
+            !keyEvent.metaKey &&
+            !keyEvent.shiftKey &&
+            typeof ui?.cycleThinkingLevel === 'function'
         ) {
             keyEvent.preventDefault();
-            cycleModelSelect(modelSelect, keyEvent, inputFn);
+            if (!keyEvent.repeat) ui.cycleThinkingLevel();
             return;
         }
 
+        // A focused button owns its Space activation, including menu items.
         if (
-            isEditableTarget(keyEvent.target) ||
+            keyEvent.key === ' ' &&
+            keyEvent.target?.closest?.('button, [role="button"], summary, a[href]')
+        )
+            return;
+
+        if (
+            inPrompt ||
             keyEvent.ctrlKey ||
             keyEvent.metaKey ||
             keyEvent.altKey ||

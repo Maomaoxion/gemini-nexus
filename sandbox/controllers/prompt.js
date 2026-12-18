@@ -1,11 +1,15 @@
 import { appendMessage } from '../render/message.js';
 import { sendToBackground, saveSessionsToStorage } from '../../shared/messaging/index.js';
 import { t } from '../core/i18n.js';
+import { createPrefixedId } from '../../shared/utils/index.js';
 import {
     normalizeMessageImages,
     normalizeUserAttachments,
 } from '../../shared/attachments/index.js';
-import { getLiveArtifactsSystemInstruction } from '../core/live_artifacts.js';
+import {
+    getLiveArtifactsSystemInstruction,
+    getLiveArtifactLanguage,
+} from '../core/live_artifacts.js';
 import { getProviderThinkingLevel } from '../../shared/models/thinking_levels.js';
 import { getConfiguredModels } from '../../shared/settings/model_selection.js';
 import { isToolOutputText } from '../../shared/text/tool_call_text.js';
@@ -26,115 +30,106 @@ function isToolHistoryRow(message) {
     return isToolOutputText(message.text);
 }
 
+function getMcpServers(connection) {
+    const { mcpServers, mcpServerUrl, mcpTransport } = connection;
+    if (Array.isArray(mcpServers) && mcpServers.length) {
+        return mcpServers.filter(
+            (server) => server && server.enabled !== false && server.url && server.url.trim()
+        );
+    }
+    // Older configurations describe a single server with top-level fields.
+    if (!mcpServerUrl && !mcpTransport) return [];
+    return [
+        {
+            id: '_legacy_',
+            name: '',
+            transport: mcpTransport || 'sse',
+            url: mcpServerUrl || '',
+            enabled: true,
+            toolMode: 'all',
+            enabledTools: [],
+        },
+    ];
+}
+
+function buildMcpOptions(connection) {
+    const mcpServers = getMcpServers(connection);
+    const [firstServer] = mcpServers;
+    return {
+        enableMcpTools: connection.mcpEnabled === true && mcpServers.length > 0,
+        mcpServers,
+        mcpTransport: firstServer?.transport || 'sse',
+        mcpServerUrl: firstServer?.url || '',
+        mcpServerId: firstServer ? firstServer.id : null,
+        mcpToolMode: firstServer?.toolMode || 'all',
+        mcpEnabledTools: Array.isArray(firstServer?.enabledTools) ? firstServer.enabledTools : [],
+    };
+}
+
+function buildSystemInstruction(liveArtifactsEnabled, instruction) {
+    const liveArtifacts =
+        liveArtifactsEnabled === true
+            ? getLiveArtifactsSystemInstruction(getLiveArtifactLanguage())
+            : '';
+    const additional = typeof instruction === 'string' ? instruction.trim() : '';
+    return [liveArtifacts, additional].filter(Boolean).join('\n\n');
+}
+
 export class PromptController {
     constructor(sessionManager, uiController, imageManager, appController) {
         this.sessionManager = sessionManager;
         this.ui = uiController;
         this.imageManager = imageManager;
         this.app = appController;
+        this.requestId = null;
         this.cancellationTimestamp = 0;
         this.cancelledSessionTimestamps = new Map();
         this.generationStartedAt = 0;
         this.lastGenerationActivityAt = 0;
+        this.generatingWithBrowserControl = false;
     }
 
     buildRequestPayload(text, files, sessionId, extra = {}) {
         const selectedModel = this.app.getSelectedModel();
-        const conn = this.getConnectionData();
-        const provider = this.getConnectionProvider();
-        const liveArtifactsInstruction =
-            this.app.liveArtifactsEnabled === true
-                ? getLiveArtifactsSystemInstruction(this.getUiLanguage())
-                : '';
-        const extraSystemInstruction =
-            typeof extra.systemInstruction === 'string' ? extra.systemInstruction.trim() : '';
-        const systemInstruction = [liveArtifactsInstruction, extraSystemInstruction]
-            .filter(Boolean)
-            .join('\n\n');
-        const requestExtra = { ...extra };
-        delete requestExtra.systemInstruction;
-
-        // Multi-server MCP: collect all enabled servers
-        let mcpServers = [];
-        if (conn && Array.isArray(conn.mcpServers) && conn.mcpServers.length > 0) {
-            mcpServers = conn.mcpServers.filter(
-                (serverConfig) =>
-                    serverConfig &&
-                    serverConfig.enabled !== false &&
-                    serverConfig.url &&
-                    serverConfig.url.trim()
-            );
-        } else if (conn && (conn.mcpServerUrl || conn.mcpTransport)) {
-            // Legacy single-server fallback
-            mcpServers = [
-                {
-                    id: '_legacy_',
-                    name: '',
-                    transport: conn.mcpTransport || 'sse',
-                    url: conn.mcpServerUrl || '',
-                    enabled: true,
-                    toolMode: 'all',
-                    enabledTools: [],
-                },
-            ];
-        }
-
-        const enableMcpTools = conn.mcpEnabled === true && mcpServers.length > 0;
-        const firstServer = mcpServers[0] || null;
+        const connection = this.ui?.settings?.connectionData || {};
+        const provider = this.app.getConnectionProvider();
+        const { systemInstruction: instruction, ...requestExtra } = extra;
+        const systemInstruction = buildSystemInstruction(
+            this.app.liveArtifactsEnabled,
+            instruction
+        );
         const nativeTools = provider !== 'web';
 
         return {
             action: 'SEND_PROMPT',
+            requestId: this.requestId,
             text,
             files,
             model: selectedModel,
-            webThinkingLevel: conn.webThinkingLevel,
+            webThinkingLevel: connection.webThinkingLevel,
             ...(provider === 'web'
                 ? {}
                 : {
-                      thinkingLevel: getProviderThinkingLevel(conn, provider),
+                      thinkingLevel: getProviderThinkingLevel(connection, provider),
                       // The selected model may have just been added from the
                       // catalog; the background's stored list can lag that write.
-                      configuredModels: getConfiguredModels(conn, provider).join(', '),
+                      configuredModels: getConfiguredModels(connection, provider).join(', '),
                   }),
             referencedTabs: this.app.getReferencedTabs?.() || [],
             enableDebugTools: this.app.debugToolsActive === true,
             nativeTools,
+            includePageContext: this.app.pageContextActive,
             enableBrowserControl: this.app.browserControlActive,
             hostIsTab: this.app.hostIsTab === true,
-            enableMcpTools,
-            mcpServers,
-            mcpTransport: firstServer ? firstServer.transport || 'sse' : 'sse',
-            mcpServerUrl: firstServer ? firstServer.url || '' : '',
-            mcpServerId: firstServer ? firstServer.id : null,
-            mcpToolMode: firstServer && firstServer.toolMode ? firstServer.toolMode : 'all',
-            mcpEnabledTools:
-                firstServer && Array.isArray(firstServer.enabledTools)
-                    ? firstServer.enabledTools
-                    : [],
+            ...buildMcpOptions(connection),
             sessionId,
             ...(systemInstruction ? { systemInstruction } : {}),
             ...requestExtra,
         };
     }
 
-    getUiLanguage() {
-        const lang = document.documentElement.lang || '';
-        return lang.toLowerCase().startsWith('en') ? 'en' : 'zh';
-    }
-
-    getConnectionData() {
-        return this.ui && this.ui.settings && this.ui.settings.connectionData
-            ? this.ui.settings.connectionData
-            : {};
-    }
-
-    getConnectionProvider() {
-        return this.app.getConnectionProvider();
-    }
-
     canEditHistory() {
-        return this.getConnectionProvider() !== 'web';
+        return this.app.getConnectionProvider() !== 'web';
     }
 
     getMessageEditOptions(messageIndex) {
@@ -275,17 +270,15 @@ export class PromptController {
         return -1;
     }
 
-    setGeneratingState(isGenerating, sessionId = null) {
+    setGeneratingState(isGenerating, sessionId = null, requestId = null) {
+        this.requestId = isGenerating ? requestId || createPrefixedId('sidepanel') : null;
         this.app.isGenerating = isGenerating;
         this.app.generatingSessionId = isGenerating ? sessionId : null;
-        if (isGenerating) {
-            const now = Date.now();
-            this.generationStartedAt = now;
-            this.lastGenerationActivityAt = now;
-        } else {
-            this.generationStartedAt = 0;
-            this.lastGenerationActivityAt = 0;
-        }
+        // The toggle can change while an ordinary reply is streaming.
+        this.generatingWithBrowserControl = isGenerating && this.app.browserControlActive === true;
+        const startedAt = isGenerating ? Date.now() : 0;
+        this.generationStartedAt = startedAt;
+        this.lastGenerationActivityAt = startedAt;
         this.ui.setLoading(isGenerating);
         this.app.sessionFlow.refreshHistoryUI();
         this._armGenerationWatchdog(isGenerating);
@@ -300,6 +293,13 @@ export class PromptController {
         this._armGenerationWatchdog(true);
     }
 
+    cancelBackgroundRequest() {
+        sendToBackground({
+            action: 'CANCEL_PROMPT',
+            ...(this.requestId && { requestId: this.requestId }),
+        });
+    }
+
     /**
      * Hard-reset generating UI/state. Safe to call multiple times.
      * Does not send CANCEL_PROMPT (caller may do that).
@@ -309,14 +309,17 @@ export class PromptController {
             clearTimeout(this._generationWatchdogTimer);
             this._generationWatchdogTimer = null;
         }
+        // A successful reply finalizes the existing bubble; only recovery paths
+        // drop the partial stream and its DOM. Clear while the generating
+        // session id is still available so a switched-away tab clears its own.
+        if (!keepStream) this.app.messageHandler?.clearActiveStream?.();
+        this.requestId = null;
         this.app.isGenerating = false;
         this.app.generatingSessionId = null;
+        this.generatingWithBrowserControl = false;
         this.generationStartedAt = 0;
         this.lastGenerationActivityAt = 0;
         this.ui.setLoading(false);
-        // A successful reply finalizes the existing bubble; only recovery paths
-        // drop the partial stream and its DOM.
-        if (!keepStream) this.app.messageHandler?.clearActiveStream?.();
         this.app.sessionFlow?.refreshHistoryUI?.();
         if (status) {
             this.ui.updateStatus(status);
@@ -342,10 +345,9 @@ export class PromptController {
         }
         if (!isGenerating) return;
         const startedFor = this.app.generatingSessionId;
-        const timeoutMs =
-            this.app.browserControlActive === true
-                ? WATCHDOG_BROWSER_CONTROL_MS
-                : WATCHDOG_DEFAULT_MS;
+        const timeoutMs = this.generatingWithBrowserControl
+            ? WATCHDOG_BROWSER_CONTROL_MS
+            : WATCHDOG_DEFAULT_MS;
         this._generationWatchdogTimer = setTimeout(() => {
             this._generationWatchdogTimer = null;
             if (!this.app.isGenerating) return;
@@ -365,7 +367,7 @@ export class PromptController {
             // Cancel the SW run so late tool outputs / replies cannot race a
             // new send. forceClear alone only unlocks UI and drops messages.
             this.recordCancellation();
-            sendToBackground({ action: 'CANCEL_PROMPT' });
+            this.cancelBackgroundRequest();
             this.forceClearGenerating({ status: t('requestTimedOut'), keepStatusMs: 4000 });
         }, timeoutMs);
     }
@@ -389,34 +391,14 @@ export class PromptController {
         });
     }
 
-    async sendPromptText(text, files = []) {
-        if (this.app.isGenerating) {
-            console.info('[Gemini Nexus] send ignored: already generating', {
-                sessionId: this.app.generatingSessionId,
-            });
-            return;
-        }
+    showPromptNotice(message, durationMs) {
+        this.ui.updateStatus(message);
+        setTimeout(() => {
+            if (!this.app.isGenerating) this.ui.updateStatus('');
+        }, durationMs);
+    }
 
-        if (!text && files.length === 0) {
-            this.ui.updateStatus(t('enterMessageToSend'));
-            setTimeout(() => {
-                if (!this.app.isGenerating) this.ui.updateStatus('');
-            }, 2000);
-            return;
-        }
-
-        if (!this.sessionManager.currentSessionId) {
-            this.sessionManager.createSession();
-        }
-
-        const currentId = this.sessionManager.currentSessionId;
-        const session = this.sessionManager.getCurrentSession();
-        if (!session) {
-            console.error('[Gemini Nexus] send aborted: no current session after create');
-            this.ui.updateStatus(t('sessionCreateFailed'));
-            return;
-        }
-
+    appendUserMessage(currentId, session, text, files) {
         if (session.messages.length === 0) {
             const titleUpdate = this.sessionManager.updateTitle(currentId, text || t('imageSent'));
             if (titleUpdate) this.app.sessionFlow.refreshHistoryUI();
@@ -444,11 +426,7 @@ export class PromptController {
             sessionId: currentId,
         });
 
-        // Stay on the current session without a full switchToSession remount.
-        // switchToSession re-renders the whole history and, when session.context
-        // is null (normal for Web + API providers), fires RESET_CONTEXT which
-        // clears AuthManager tokens and rotates multi-account pointers — that
-        // must not run on every send.
+        // Rebinding in place avoids resetting the background context on every send.
         this.app.boundSessionId = currentId;
         this.app.saveCurrentTabSessionBinding?.(currentId);
         this.app.sessionFlow.refreshHistoryUI();
@@ -460,10 +438,39 @@ export class PromptController {
                 model: this.app.getSelectedModel(),
             });
         }
+    }
 
-        this.ui.resetInput();
-        this.imageManager.clearFile();
-        this.app.clearComposerDraftAfterSend?.();
+    async sendPromptText(text, files = [], { consumeDraft = false } = {}) {
+        if (this.app.isGenerating) {
+            console.info('[Gemini Nexus] send ignored: already generating', {
+                sessionId: this.app.generatingSessionId,
+            });
+            return;
+        }
+
+        if (!text && files.length === 0) {
+            this.showPromptNotice(t('enterMessageToSend'), 2000);
+            return;
+        }
+
+        if (!this.sessionManager.currentSessionId) {
+            this.sessionManager.createSession();
+        }
+
+        const currentId = this.sessionManager.currentSessionId;
+        const session = this.sessionManager.getCurrentSession();
+        if (!session) {
+            console.error('[Gemini Nexus] send aborted: no current session after create');
+            this.ui.updateStatus(t('sessionCreateFailed'));
+            return;
+        }
+
+        this.appendUserMessage(currentId, session, text, files);
+        if (consumeDraft) {
+            this.ui.resetInput();
+            this.imageManager.clearFile();
+            this.app.clearComposerDraftAfterSend?.();
+        }
 
         this.setGeneratingState(true, currentId);
 
@@ -484,10 +491,14 @@ export class PromptController {
     async send() {
         if (this.app.isGenerating) return;
 
+        if (this.imageManager.hasPendingFiles?.()) {
+            this.showPromptNotice(t('waitForAttachments'), 2500);
+            return;
+        }
         const text = this.ui.inputFn.value.trim();
         const files = this.imageManager.getFiles();
 
-        await this.sendPromptText(text, files);
+        await this.sendPromptText(text, files, { consumeDraft: true });
     }
 
     async sendText(text) {
@@ -498,10 +509,7 @@ export class PromptController {
     async resendFromMessage(messageIndex, editedText) {
         if (this.app.isGenerating) return false;
         if (!this.canEditHistory()) {
-            this.ui.updateStatus(t('editNotSupportedForWeb'));
-            setTimeout(() => {
-                if (!this.app.isGenerating) this.ui.updateStatus('');
-            }, 3000);
+            this.showPromptNotice(t('editNotSupportedForWeb'), 3000);
             return false;
         }
 
@@ -516,6 +524,11 @@ export class PromptController {
             return false;
         }
 
+        const editBase = {
+            timestamp: session.timestamp,
+            messageCount: session.messages.length,
+            title: session.title,
+        };
         const editResult = this.sessionManager.editUserMessageAndTruncate(
             currentId,
             messageIndex,
@@ -526,6 +539,7 @@ export class PromptController {
         saveSessionsToStorage(this.sessionManager.getPersistableSessions(), {
             type: 'replaceSession',
             sessionId: currentId,
+            editBase,
         });
         this.app.sessionFlow.refreshHistoryUI();
         this.app.rerender();
@@ -539,22 +553,20 @@ export class PromptController {
         sendToBackground(
             this.buildRequestPayload(nextText, files, currentId, {
                 historyOverride: editResult.previousMessages,
-                sessionSnapshot: editResult.session,
+                sessionSnapshot: { ...editResult.session, editBase },
             })
         );
 
         return true;
     }
 
-    cancel() {
+    cancel({ notifyBackground = true } = {}) {
         // Always clear local generating UI even if state was half-desynced
         // (isGenerating true without a live SW run). Previously we returned
         // early when !isGenerating, leaving a stuck Stop button with no way out.
         const wasGenerating = this.app.isGenerating === true;
         this.recordCancellation();
-        if (wasGenerating) {
-            sendToBackground({ action: 'CANCEL_PROMPT' });
-        }
+        if (wasGenerating && notifyBackground) this.cancelBackgroundRequest();
         this.forceClearGenerating({
             status: wasGenerating ? t('cancelled') : '',
             keepStatusMs: 2500,

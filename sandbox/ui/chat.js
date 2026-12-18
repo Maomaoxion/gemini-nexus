@@ -1,9 +1,36 @@
 import { t } from '../core/i18n.js';
-import { copyToClipboard } from '../render/clipboard.js';
+import { copyWithFeedback } from '../render/copy_button.js';
 import { cleanupLiveArtifacts } from '../render/artifacts.js';
 import { createTurnMessage } from '../render/turn_message.js';
 import { TemplateIcons } from './templates/icons.js';
-import '../../shared/ui/copy_feedback.js';
+
+const HISTORY_LAYOUT_DELAY_MS = 50;
+
+function handleHistoryClick(event) {
+    const href = event.target.closest('a[href]')?.getAttribute('href');
+    if (href && /^https?:\/\//i.test(href)) {
+        event.preventDefault();
+        event.stopPropagation();
+        window.parent.postMessage({ action: 'OPEN_EXTERNAL_URL', payload: { url: href } }, '*');
+        return;
+    }
+
+    const copyButton = event.target.closest('.copy-code-btn');
+    if (!copyButton) return;
+    const block = copyButton.closest('.code-block-wrapper');
+    copyWithFeedback(copyButton, () => block?.querySelector('code')?.textContent);
+}
+
+function observeChangedRows(observer, changes) {
+    for (const { addedNodes, removedNodes } of changes) {
+        for (const row of removedNodes) {
+            if (row.nodeType === Node.ELEMENT_NODE) observer.unobserve(row);
+        }
+        for (const row of addedNodes) {
+            if (row.nodeType === Node.ELEMENT_NODE) observer.observe(row);
+        }
+    }
+}
 
 export class ChatController {
     constructor(elements) {
@@ -11,20 +38,21 @@ export class ChatController {
         this.statusDiv = elements.statusDiv;
         this.inputFn = elements.inputFn;
         this.sendBtn = elements.sendBtn;
+        this.pageContextBtn = document.getElementById('page-context-btn');
         this.liveArtifactsBtn = document.getElementById('live-artifacts-btn');
         this.imagePreview = elements.imagePreview || document.getElementById('image-preview');
         this.footerEl = document.querySelector('.footer');
         this.currentTurnView = null;
         this.shouldFollowBottom = true;
+        this.lastScrollTop = 0;
         this.scrollFrame = null;
-        this.scrollEventFrame = null;
+        this.scrollTimer = null;
         this.userScrollIntent = null;
         this.lastTouchScrollTop = null;
         this.resizeObserver = null;
         this.footerResizeObserver = null;
         this.footerOffsetFrame = null;
         this.lastFooterHeight = 0;
-        this.observedResizeElements = new WeakSet();
         this.hasAttachments = false;
 
         this.initListeners();
@@ -51,15 +79,15 @@ export class ChatController {
                 input.dispatchEvent(new Event('input', { bubbles: true }));
                 input.focus();
             } else if (action === 'capture') {
-                const button = document.getElementById('capture-menu-btn');
-                // Open the Capture dropdown directly — tool_button_events handles toggleMenu
-                if (button) button.click();
-            } else if (action === 'browser-control') {
-                const button = document.getElementById('browser-control-btn');
-                if (button) {
-                    if (button.getAttribute('aria-pressed') !== 'true') button.click();
-                    else this.inputFn?.focus();
-                }
+                // The document's outside-click listener would close the menu again.
+                event.stopPropagation();
+                document.getElementById('capture-menu-btn')?.click();
+            } else if (action === 'upload') {
+                document.getElementById('image-input')?.click();
+            } else if (action === 'page-context' || action === 'browser-control') {
+                const button = document.getElementById(`${action}-btn`);
+                if (button?.getAttribute('aria-pressed') === 'true') this.inputFn?.focus();
+                else button?.click();
             }
         });
     }
@@ -74,73 +102,27 @@ export class ChatController {
             });
         }
 
-        if (this.historyDiv) {
-            this.historyDiv.addEventListener('click', async (clickEvent) => {
-                const link = clickEvent.target.closest('a[href]');
-                if (link) {
-                    const href = link.getAttribute('href');
-                    if (href && /^https?:\/\//i.test(href)) {
-                        clickEvent.preventDefault();
-                        clickEvent.stopPropagation();
-                        window.parent.postMessage(
-                            {
-                                action: 'OPEN_EXTERNAL_URL',
-                                payload: { url: href },
-                            },
-                            '*'
-                        );
-                        return;
-                    }
-                }
-
-                const copyCodeButton = clickEvent.target.closest('.copy-code-btn');
-                if (!copyCodeButton) return;
-
-                const codeBlockWrapper = copyCodeButton.closest('.code-block-wrapper');
-                const codeElement = codeBlockWrapper.querySelector('code');
-                if (!codeElement) return;
-
-                try {
-                    await copyToClipboard(codeElement.textContent);
-
-                    globalThis.GeminiCopyFeedback.showCopied(copyCodeButton, t('copied'));
-                } catch (error) {
-                    console.error('Failed to copy code', error);
-                }
-            });
-        }
-
-        if (this.historyDiv) {
-            this.historyDiv.addEventListener(
-                'scroll',
-                () => {
-                    // Scroll fires at frame rate while streaming; coalesce layout
-                    // reads to one per frame.
-                    if (this.scrollEventFrame !== null) return;
-                    this.scrollEventFrame = window.requestAnimationFrame(() => {
-                        this.scrollEventFrame = null;
-                        this.handleHistoryScroll();
-                    });
-                },
-                { passive: true }
-            );
-            this.historyDiv.addEventListener('wheel', (event) => this.handleHistoryWheel(event), {
-                passive: true,
-            });
-            this.historyDiv.addEventListener('pointerdown', () => this.handleHistoryPointerDown(), {
-                passive: true,
-            });
-            window.addEventListener('pointerup', () => this.handleHistoryPointerUp(), {
-                passive: true,
-            });
-            this.historyDiv.addEventListener('touchstart', () => this.handleHistoryTouchStart(), {
-                passive: true,
-            });
-            this.historyDiv.addEventListener('touchmove', () => this.handleHistoryTouchMove(), {
-                passive: true,
-            });
-            this.initScrollObservers();
-        }
+        if (!this.historyDiv) return;
+        this.historyDiv.addEventListener('click', handleHistoryClick);
+        this.historyDiv.addEventListener('scroll', () => this.handleHistoryScroll(), {
+            passive: true,
+        });
+        this.historyDiv.addEventListener('wheel', (event) => this.handleHistoryWheel(event), {
+            passive: true,
+        });
+        this.historyDiv.addEventListener('pointerdown', () => this.handleHistoryPointerDown(), {
+            passive: true,
+        });
+        window.addEventListener('pointerup', () => this.handleHistoryPointerUp(), {
+            passive: true,
+        });
+        this.historyDiv.addEventListener('touchstart', () => this.handleHistoryTouchStart(), {
+            passive: true,
+        });
+        this.historyDiv.addEventListener('touchmove', () => this.handleHistoryTouchMove(), {
+            passive: true,
+        });
+        this.initScrollObservers();
     }
 
     initFooterOffsetSync() {
@@ -179,12 +161,21 @@ export class ChatController {
     }
 
     clear() {
-        // Release Live Artifact listeners/iframes first: blanking innerHTML
-        // alone would orphan them.
-        if (this.historyDiv) {
-            cleanupLiveArtifacts(this.historyDiv);
-            this.historyDiv.innerHTML = '';
+        if (!this.historyDiv) return;
+        clearTimeout(this.scrollTimer);
+        if (this.scrollFrame !== null) window.cancelAnimationFrame(this.scrollFrame);
+        this.scrollFrame = null;
+        this.shouldFollowBottom = true;
+        this.lastScrollTop = 0;
+        // A switch can leave an open editor or thinking timer behind. Clean all
+        // preview listeners in one pass, including previews outside message rows.
+        for (const row of this.historyDiv.children) {
+            row.__messageController?.dispose?.({ cleanupArtifacts: false });
         }
+        cleanupLiveArtifacts(this.historyDiv);
+        this.historyDiv.replaceChildren();
+        this.userScrollIntent = null;
+        this.lastTouchScrollTop = null;
         this.currentTurnView = null;
     }
 
@@ -286,6 +277,7 @@ export class ChatController {
         const isNearBottom = this.isNearBottom();
         if (isNearBottom === null) return;
 
+        this.lastScrollTop = this.historyDiv.scrollTop;
         if (!isNearBottom) {
             this.shouldFollowBottom = false;
             this.cancelScheduledBottomScroll();
@@ -304,36 +296,24 @@ export class ChatController {
     initScrollObservers() {
         if (!this.historyDiv) return;
 
-        if (typeof MutationObserver !== 'undefined') {
-            const mutationObserver = new MutationObserver((records) => {
-                // Token updates only mutate text; only new nodes need the
-                // resize observer. Avoid rescanning the whole list per token.
-                if (records.some((record) => record.type === 'childList')) {
-                    this.observeScrollableChildren();
-                }
-                this.followStreamingContent();
-            });
-            mutationObserver.observe(this.historyDiv, {
-                childList: true,
-                subtree: true,
-                characterData: true,
-            });
-        }
-
         if (typeof ResizeObserver !== 'undefined') {
             this.resizeObserver = new ResizeObserver(() => this.followStreamingContent());
             this.resizeObserver.observe(this.historyDiv);
-            this.observeScrollableChildren();
+            for (const row of this.historyDiv.children) this.resizeObserver.observe(row);
         }
-    }
 
-    observeScrollableChildren() {
-        if (!this.resizeObserver || !this.historyDiv) return;
-
-        Array.from(this.historyDiv.children).forEach((child) => {
-            if (this.observedResizeElements.has(child)) return;
-            this.observedResizeElements.add(child);
-            this.resizeObserver.observe(child);
+        if (typeof MutationObserver === 'undefined') return;
+        // Row resizes cover streamed text and image loads. Only watch the
+        // entire subtree when the browser lacks ResizeObserver.
+        const watchSubtree = !this.resizeObserver;
+        const observer = new MutationObserver((changes) => {
+            if (this.resizeObserver) observeChangedRows(this.resizeObserver, changes);
+            if (this.historyDiv.childElementCount) this.followStreamingContent();
+        });
+        observer.observe(this.historyDiv, {
+            childList: true,
+            subtree: watchSubtree,
+            characterData: watchSubtree,
         });
     }
 
@@ -349,9 +329,13 @@ export class ChatController {
 
         this.scrollFrame = window.requestAnimationFrame(() => {
             this.scrollFrame = null;
-            // A pending frame must not pull the viewport down after the user
-            // scrolled away in the same frame.
             if (!this.historyDiv || !this.shouldFollowBottom) return;
+            // Chrome may deliver the scroll event after this frame. A growing
+            // reply changes scrollHeight, but moving up also lowers scrollTop.
+            if (this.historyDiv.scrollTop < this.lastScrollTop && !this.isNearBottom()) {
+                this.shouldFollowBottom = false;
+                return;
+            }
             this.historyDiv.scrollTo({
                 top: this.historyDiv.scrollHeight,
                 behavior,
@@ -369,32 +353,35 @@ export class ChatController {
         this.scheduleBottomScroll('instant');
     }
 
+    // History restoration and explicit navigation share a single pending scroll.
+    // A later request supersedes it, and clear() cancels it on session changes.
+    #scheduleHistoryScroll(scroll) {
+        clearTimeout(this.scrollTimer);
+        this.scrollTimer = setTimeout(scroll, HISTORY_LAYOUT_DELAY_MS);
+    }
+
     restoreScrollState(state) {
         if (!this.historyDiv || !state) return;
-
-        setTimeout(() => {
-            if (state.isNearBottom) {
-                this.shouldFollowBottom = true;
+        this.shouldFollowBottom = state.isNearBottom;
+        this.#scheduleHistoryScroll(() => {
+            this.shouldFollowBottom = Boolean(state.isNearBottom);
+            if (this.shouldFollowBottom) {
                 this.scheduleBottomScroll('instant');
                 return;
             }
-
-            this.shouldFollowBottom = false;
             const maxScrollTop = Math.max(
                 0,
                 this.historyDiv.scrollHeight - this.historyDiv.clientHeight
             );
             this.historyDiv.scrollTop = Math.min(state.scrollTop, maxScrollTop);
-        }, 50);
+        });
     }
 
     scrollToBottom(options = {}) {
         if (!this.historyDiv) return;
         if (options.mode !== 'bottom' && options.force !== true && !this.shouldFollowBottom) return;
-
-        setTimeout(() => {
+        this.#scheduleHistoryScroll(() => {
             if (!this.historyDiv) return;
-
             if (options.mode === 'bottom') {
                 this.shouldFollowBottom = true;
                 this.scheduleBottomScroll('instant');
@@ -422,7 +409,7 @@ export class ChatController {
             } else {
                 this.historyDiv.scrollTop = this.historyDiv.scrollHeight;
             }
-        }, 50);
+        });
     }
 
     getInputValue() {
@@ -442,7 +429,16 @@ export class ChatController {
     }
 
     resetInput() {
-        this.setInputValue('', { focus: true });
+        if (this.inputFn) {
+            this.inputFn.value = '';
+            this.inputFn.style.height = 'auto';
+            this.updateFooterOffset();
+            // Chrome blocks focus in a sandbox until the user interacts with it.
+            if (window.parent === window || navigator.userActivation?.hasBeenActive !== false) {
+                this.inputFn.focus();
+            }
+        }
+        this.syncSendEnabled();
     }
 
     setHasAttachments(hasAttachments) {
@@ -474,6 +470,13 @@ export class ChatController {
         this.sendBtn.classList.toggle('is-empty', !canSend);
     }
 
+    togglePageContext(isActive) {
+        if (this.pageContextBtn) {
+            this.pageContextBtn.classList.toggle('active', isActive);
+            this.pageContextBtn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+        }
+    }
+
     toggleLiveArtifacts(isActive) {
         if (this.liveArtifactsBtn) {
             this.liveArtifactsBtn.classList.toggle('active', isActive);
@@ -482,26 +485,16 @@ export class ChatController {
     }
 
     setLoading(isLoading) {
-        if (isLoading) {
-            this.updateStatus(''); // Clear status text, only show spinner
-            if (this.statusDiv) this.statusDiv.classList.add('thinking');
+        this.updateStatus('');
+        this.statusDiv?.classList.toggle('thinking', isLoading);
+        if (!this.sendBtn) return;
 
-            if (this.sendBtn) {
-                this.sendBtn.innerHTML = TemplateIcons.STOP;
-                this.sendBtn.title = t('stopGenerating');
-                this.sendBtn.classList.add('generating');
-                this.sendBtn.disabled = false;
-            }
-        } else {
-            this.updateStatus('');
-            if (this.statusDiv) this.statusDiv.classList.remove('thinking');
-
-            if (this.sendBtn) {
-                this.sendBtn.innerHTML = TemplateIcons.SEND;
-                this.sendBtn.title = t('sendMessage');
-                this.sendBtn.classList.remove('generating');
-            }
-            this.syncSendEnabled();
-        }
+        const titleKey = isLoading ? 'stopGenerating' : 'sendMessageTooltip';
+        this.sendBtn.innerHTML = isLoading ? TemplateIcons.STOP : TemplateIcons.SEND;
+        this.sendBtn.dataset.i18nTitle = titleKey;
+        this.sendBtn.title = isLoading ? t('stopGenerating') : t('sendMessageTooltip');
+        this.sendBtn.setAttribute('aria-label', this.sendBtn.title);
+        this.sendBtn.classList.toggle('generating', isLoading);
+        this.syncSendEnabled();
     }
 }

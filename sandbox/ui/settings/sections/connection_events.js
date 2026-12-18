@@ -1,69 +1,24 @@
+import { createPrefixedId } from '../../../../shared/utils/index.js';
+import {
+    createDefaultMcpServer,
+    getDefaultMcpUrlForTransport,
+} from '../../../../shared/settings/connection.js';
+import { saveDedicatedApiProviderEdits } from './dedicated_api_fields.js';
 import { sendToBackground } from '../../../../shared/messaging/index.js';
 import { inferMcpTransport, normalizeMcpHeaders } from '../../../../shared/mcp/transport.js';
-import {
-    getDedicatedApiProviderConfig,
-    isDedicatedApiProvider,
-} from '../../../../shared/settings/dedicated_providers.js';
-import { t } from '../../../core/i18n.js';
 import {
     CONTEXT_WINDOW_MIN_TOKENS,
     normalizeContextWindowTokens,
 } from '../../../../shared/models/context_window.js';
+import { t } from '../../../core/i18n.js';
 
 export function bindConnectionSectionEvents(section) {
     const { providerSelect } = section.elements;
     if (providerSelect) {
         providerSelect.addEventListener('change', (event) => {
-            section._saveDedicatedApiProviderEdits(section.activeProvider);
+            saveDedicatedApiProviderEdits(section);
             section.updateVisibility(event.target.value);
             section.callbacks?.onProviderChange?.(event.target.value);
-        });
-    }
-
-    const { dedicatedApiRefreshModels } = section.elements;
-    if (dedicatedApiRefreshModels) {
-        dedicatedApiRefreshModels.addEventListener('click', () => {
-            const provider = providerSelect?.value || section.activeProvider;
-            const config = getDedicatedApiProviderConfig(provider);
-            if (!isDedicatedApiProvider(provider)) return;
-
-            section._saveDedicatedApiProviderEdits(provider);
-            const providerSettings = section.dedicatedApiProviders[provider] || {};
-            section.setProviderModelListStatus(t('modelListFetching'), false, provider);
-            dedicatedApiRefreshModels.disabled = true;
-            sendToBackground({
-                action: 'GET_PROVIDER_MODELS',
-                provider,
-                baseUrl: providerSettings.baseUrl || config.defaultBaseUrl,
-                apiKey: providerSettings.apiKey || '',
-            });
-        });
-    }
-
-    const { officialRefreshModels, openaiRefreshModels } = section.elements;
-    if (officialRefreshModels) {
-        officialRefreshModels.addEventListener('click', () => {
-            section.setProviderModelListStatus(t('modelListFetching'), false, 'official');
-            officialRefreshModels.disabled = true;
-            sendToBackground({
-                action: 'GET_PROVIDER_MODELS',
-                provider: 'official',
-                baseUrl: section.elements.officialBaseUrl?.value.trim() || '',
-                apiKey: section.elements.apiKeyInput?.value.trim() || '',
-            });
-        });
-    }
-
-    if (openaiRefreshModels) {
-        openaiRefreshModels.addEventListener('click', () => {
-            section.setProviderModelListStatus(t('modelListFetching'), false, 'openai');
-            openaiRefreshModels.disabled = true;
-            sendToBackground({
-                action: 'GET_PROVIDER_MODELS',
-                provider: 'openai',
-                baseUrl: section.elements.openaiBaseUrl?.value.trim() || '',
-                apiKey: section.elements.openaiApiKey?.value.trim() || '',
-            });
         });
     }
 
@@ -83,6 +38,7 @@ export function bindConnectionSectionEvents(section) {
     if (mcpEnabled) {
         mcpEnabled.addEventListener('change', (event) => {
             section.updateMcpVisibility(event.target.checked === true);
+            section.setMcpTestStatus('');
         });
     }
 
@@ -105,7 +61,11 @@ export function bindConnectionSectionEvents(section) {
 
     if (mcpServerSelect) {
         mcpServerSelect.addEventListener('change', (event) => {
-            section._saveCurrentServerEdits();
+            if (!section._saveCurrentServerEdits()) {
+                mcpServerSelect.value = section.mcpActiveServerId;
+                mcpHeaders?.focus();
+                return;
+            }
             section.mcpActiveServerId = event.target.value;
             section._loadActiveServerIntoForm();
             section._renderMcpServerOptions();
@@ -115,8 +75,8 @@ export function bindConnectionSectionEvents(section) {
 
     if (mcpAddServer) {
         mcpAddServer.addEventListener('click', () => {
-            section._saveCurrentServerEdits();
-            const server = section._getDefaultServer();
+            if (!section._saveCurrentServerEdits()) return mcpHeaders?.focus();
+            const server = createDefaultMcpServer();
             section.mcpServers.push(server);
             section.mcpActiveServerId = server.id;
             section._renderMcpServerOptions();
@@ -136,11 +96,13 @@ export function bindConnectionSectionEvents(section) {
             // HTTP connection stays open in the background's connection map and
             // the UI keeps a stale tool entry for a server that no longer exists.
             section.disconnectMcpServer(id);
+            section.mcpToolsCache.delete(id);
+            section.mcpToolsUiState.delete(id);
 
             section.mcpServers = section.mcpServers.filter((server) => server.id !== id);
 
             if (section.mcpServers.length === 0) {
-                const server = section._getDefaultServer();
+                const server = createDefaultMcpServer();
                 server.enabled = false;
                 section.mcpServers = [server];
             }
@@ -167,14 +129,14 @@ export function bindConnectionSectionEvents(section) {
             const nextTransport = mcpTransport.value || 'sse';
 
             if (mcpServerUrl) {
-                mcpServerUrl.placeholder = section._getDefaultUrlForTransport(nextTransport);
+                mcpServerUrl.placeholder = getDefaultMcpUrlForTransport(nextTransport);
             }
 
             if (server && mcpServerUrl) {
                 const currentUrl = (mcpServerUrl.value || '').trim();
-                const prevDefault = section._getDefaultUrlForTransport(prevTransport);
+                const prevDefault = getDefaultMcpUrlForTransport(prevTransport);
                 if (!currentUrl || currentUrl === prevDefault) {
-                    mcpServerUrl.value = section._getDefaultUrlForTransport(nextTransport);
+                    mcpServerUrl.value = getDefaultMcpUrlForTransport(nextTransport);
                 }
             }
 
@@ -196,17 +158,18 @@ export function bindConnectionSectionEvents(section) {
         });
     }
 
-    if (mcpRefreshTools) {
-        mcpRefreshTools.addEventListener('click', () => {
+    function bindMcpRequest(button, action, status) {
+        button?.addEventListener('click', () => {
             if (!section._saveCurrentServerEdits()) return;
             const server = section._getActiveServer();
             if (!server) return;
 
-            section.setMcpTestStatus(t('mcpFetchingTools'));
+            const requestId = createPrefixedId('mcp');
+            section.setMcpTestStatus(status(), false, requestId);
             sendToBackground({
-                action: 'MCP_LIST_TOOLS',
+                action,
+                requestId,
                 serverId: server.id,
-                requestKey: section._serverKey(server),
                 transport: inferMcpTransport(server.transport, server.url),
                 url: server.url || '',
                 headers: normalizeMcpHeaders(server.headers),
@@ -214,8 +177,12 @@ export function bindConnectionSectionEvents(section) {
         });
     }
 
+    bindMcpRequest(mcpRefreshTools, 'MCP_LIST_TOOLS', () => t('mcpFetchingTools'));
+    bindMcpRequest(mcpTestConnection, 'MCP_TEST_CONNECTION', () => t('mcpTestingConnection'));
+
     if (mcpEnableAllTools) {
         mcpEnableAllTools.addEventListener('click', () => {
+            if (!section._saveCurrentServerEdits()) return mcpHeaders?.focus();
             const server = section._getActiveServer();
             if (!server) return;
             const cached = section._getCachedTools(server);
@@ -229,29 +196,13 @@ export function bindConnectionSectionEvents(section) {
 
     if (mcpDisableAllTools) {
         mcpDisableAllTools.addEventListener('click', () => {
+            if (!section._saveCurrentServerEdits()) return mcpHeaders?.focus();
             const server = section._getActiveServer();
             if (!server) return;
             server.toolMode = 'selected';
             server.enabledTools = [];
             section._loadActiveServerIntoForm();
             section._renderToolsUI();
-        });
-    }
-
-    if (mcpTestConnection) {
-        mcpTestConnection.addEventListener('click', () => {
-            if (!section._saveCurrentServerEdits()) return;
-            const server = section._getActiveServer();
-            if (!server) return;
-
-            section.setMcpTestStatus(t('mcpTestingConnection'));
-            sendToBackground({
-                action: 'MCP_TEST_CONNECTION',
-                serverId: server.id,
-                transport: inferMcpTransport(server.transport, server.url),
-                url: server.url || '',
-                headers: normalizeMcpHeaders(server.headers),
-            });
         });
     }
 }

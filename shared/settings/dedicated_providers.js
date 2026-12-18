@@ -2,6 +2,9 @@ import {
     DEDICATED_API_PROVIDER_IDS,
     DEDICATED_API_PROVIDERS,
     DEFAULT_THINKING_LEVEL,
+    resolveApiModels,
+    selectConfiguredModel,
+    parseConfiguredModels,
 } from '../config/constants.js';
 
 const STORAGE_SUFFIXES = Object.freeze({
@@ -13,13 +16,6 @@ const STORAGE_SUFFIXES = Object.freeze({
     webSearch: 'WebSearch',
     providerRouting: 'ProviderRouting',
 });
-
-function parseConfiguredModels(rawModels) {
-    return String(rawModels || '')
-        .split(',')
-        .map((model) => model.trim())
-        .filter(Boolean);
-}
 
 function getProviderConfig(provider) {
     return DEDICATED_API_PROVIDERS?.[provider] || null;
@@ -83,9 +79,19 @@ function getDashScopeThinkingPayload(thinkingLevel = DEFAULT_THINKING_LEVEL) {
     };
 }
 
-function getZhipuThinkingPayload(thinkingLevel = DEFAULT_THINKING_LEVEL) {
+const DEEPSEEK_THINKING_MODELS = /^(deepseek-flash|deepseek-v4-pro)$/i;
+
+function getZhipuThinkingPayload(thinkingLevel, model) {
     if (isAutoThinkingLevel(thinkingLevel)) return {};
-    if (thinkingLevel === 'off') {
+    // GLM-5.3 and GLM-5.4 reject disabled thinking, including the Flash variants.
+    if (/^glm-5\.[34](?:-|$)/i.test(model)) {
+        return {
+            thinking: { type: 'enabled' },
+            reasoning_effort:
+                thinkingLevel === 'high' ? 'max' : thinkingLevel === 'medium' ? 'high' : 'low',
+        };
+    }
+    if (thinkingLevel === 'minimal' || thinkingLevel === 'off') {
         return { thinking: { type: 'disabled' } };
     }
     return { thinking: { type: 'enabled' } };
@@ -126,15 +132,13 @@ export function getDedicatedApiDefaultModel(provider) {
 }
 
 export function getDedicatedApiSelectedModel(storageData = {}, provider) {
-    const config = getProviderConfig(provider);
-    const keys = getDedicatedApiStorageKeys(provider);
-    if (!config || !keys) return '';
-
-    const selected = storageData[keys.selectedModel];
-    if (selected) return selected;
-
-    const models = parseConfiguredModels(storageData[keys.model] || config.defaultModels);
-    return models[0] || getDedicatedApiDefaultModel(provider);
+    const settings = createDedicatedApiProviderSettings(storageData, provider);
+    if (!settings) return '';
+    return selectConfiguredModel(
+        settings.model,
+        settings.selectedModel,
+        getDedicatedApiDefaultModel(provider)
+    );
 }
 
 function createDedicatedApiProviderSettings(storageData = {}, provider) {
@@ -142,12 +146,20 @@ function createDedicatedApiProviderSettings(storageData = {}, provider) {
     const keys = getDedicatedApiStorageKeys(provider);
     if (!config || !keys) return null;
 
+    const { model, selectedModel } = resolveApiModels(
+        provider,
+        storageData[keys.model],
+        storageData[keys.selectedModel] || '',
+        storageData[keys.baseUrl]
+    );
     return {
         provider,
         baseUrl: storageData[keys.baseUrl] || config.defaultBaseUrl,
         apiKey: storageData[keys.apiKey] || '',
-        model: storageData[keys.model] || config.defaultModels,
-        selectedModel: storageData[keys.selectedModel] || '',
+        model,
+        selectedModel: selectedModel
+            ? selectConfiguredModel(model, selectedModel, config.defaultModel)
+            : '',
         thinkingLevel: storageData[keys.thinkingLevel] || DEFAULT_THINKING_LEVEL,
         webSearch: storageData[keys.webSearch] === true,
         providerRouting: storageData[keys.providerRouting] || '',
@@ -217,19 +229,35 @@ export function getDedicatedApiHeaders(provider) {
     return { ...headers };
 }
 
-export function getDedicatedApiReasoningEffort(provider, thinkingLevel = DEFAULT_THINKING_LEVEL) {
+export function getDedicatedApiReasoningEffort(
+    provider,
+    thinkingLevel = DEFAULT_THINKING_LEVEL,
+    model = getDedicatedApiDefaultModel(provider)
+) {
     if (isAutoThinkingLevel(thinkingLevel)) return null;
     const config = getProviderConfig(provider);
     if (!config) return thinkingLevel;
-    if (config.transport === 'openai-responses') return thinkingLevel;
+    if (config.transport === 'openai-responses') {
+        // GPT-6 and 5.6 use low as their lowest positive effort, not minimal.
+        return thinkingLevel === 'minimal' && /^gpt-(?:6(?:\.\d+)?|5\.6)-/i.test(model)
+            ? 'low'
+            : thinkingLevel;
+    }
+    if (provider === 'deepseek' && DEEPSEEK_THINKING_MODELS.test(model)) {
+        if (thinkingLevel === 'minimal') return null;
+        return thinkingLevel === 'medium' ? 'high' : thinkingLevel;
+    }
     return config.reasoningAdapter === 'reasoning_effort' ? thinkingLevel : null;
 }
 
 export function createDedicatedApiChatPayload(
     provider,
     providerSettings = {},
-    thinkingLevel = providerSettings.thinkingLevel || DEFAULT_THINKING_LEVEL
+    model = providerSettings.selectedModel ||
+        parseConfiguredModels(providerSettings.model)[0] ||
+        getDedicatedApiDefaultModel(provider)
 ) {
+    const thinkingLevel = providerSettings.thinkingLevel || DEFAULT_THINKING_LEVEL;
     const config = getProviderConfig(provider);
     if (!config) return null;
 
@@ -240,7 +268,13 @@ export function createDedicatedApiChatPayload(
     } else if (config.reasoningAdapter === 'dashscope_enable_thinking') {
         mergePlainObject(payload, getDashScopeThinkingPayload(thinkingLevel));
     } else if (config.reasoningAdapter === 'zhipu_thinking') {
-        mergePlainObject(payload, getZhipuThinkingPayload(thinkingLevel));
+        mergePlainObject(payload, getZhipuThinkingPayload(thinkingLevel, model));
+    } else if (
+        provider === 'deepseek' &&
+        DEEPSEEK_THINKING_MODELS.test(model) &&
+        thinkingLevel === 'minimal'
+    ) {
+        payload.thinking = { type: 'disabled' };
     }
 
     if (config.supportsProviderRouting === true) {

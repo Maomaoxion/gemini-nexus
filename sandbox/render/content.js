@@ -1,3 +1,4 @@
+import { renderMessageMath } from './math_placeholders.js';
 import { transformMarkdown } from './pipeline.js';
 import {
     cleanupLiveArtifacts,
@@ -9,9 +10,8 @@ import { escapeHtml } from '../../shared/utils/escape.js';
 import { formatT, t } from '../core/i18n.js';
 import { TemplateIcons } from '../ui/templates/icons.js';
 import { createPrefixedId } from '../../shared/utils/index.js';
-import { parseToolOutputHeader } from '../../shared/text/tool_call_text.js';
+import { parseToolOutput } from './tool_output.js';
 
-const TOOL_STEP_FOOTER_PATTERN = /\n\n\[Proceeding to step\s+(\d+)\]\s*$/;
 const TOOL_DISCLOSURE_PREFIX = 'tool-disclosure';
 // Browser-control actions share the input "Control" button glyph (cursor-chat mask).
 const BROWSER_CONTROL_TOOL_ICON = {
@@ -75,38 +75,6 @@ const TOOL_ICON_KEYWORDS = [
     { pattern: /(?:code|script|evaluate|eval)/i, id: 'code', html: TemplateIcons.CODE },
 ];
 const FALLBACK_TOOL_ICON = { id: 'tool', html: TemplateIcons.PLUG };
-
-function normalizeEscapedFenceMarkers(text) {
-    return (text || '')
-        .replace(/(?:\\+`){3}/g, '```')
-        .replace(/&grave;/gi, '`')
-        .replace(/&#96;/g, '`')
-        .replace(/&Backtick;/gi, '`');
-}
-
-function stripOuterMarkdownFence(text) {
-    const trimmed = normalizeEscapedFenceMarkers(text).trim();
-    if (!trimmed) return '';
-
-    const withoutOpening = trimmed.replace(
-        /^```[ \t]*(?:json|javascript|js|text|txt)?(?:[ \t]*\r?\n|[ \t]+)?/i,
-        ''
-    );
-    return withoutOpening.replace(/\r?\n?[ \t]*```[\s\S]*$/i, '').trim();
-}
-
-// Tool calls and tool outputs are both JSON payloads shown in a fence; pretty
-// print them and fall back to the raw text when a model emits malformed JSON.
-function formatToolJsonBody(text) {
-    const trimmed = stripOuterMarkdownFence(text);
-    if (!trimmed) return '';
-
-    try {
-        return JSON.stringify(JSON.parse(trimmed), null, 2);
-    } catch {
-        return trimmed;
-    }
-}
 
 function sanitizeToolName(toolName) {
     const raw = typeof toolName === 'string' ? toolName.trim() : '';
@@ -184,30 +152,10 @@ function formatDurationMs(durationMs) {
     return `${Math.round(value / 1000)}s`;
 }
 
-function parseToolOutputText(text) {
-    const value = typeof text === 'string' ? text : '';
-    const { toolName, body } = parseToolOutputHeader(value);
-    const stepMatch = body.match(TOOL_STEP_FOOTER_PATTERN);
-    const bodyEnd = stepMatch ? body.length - stepMatch[0].length : body.length;
-
-    return {
-        toolName,
-        body: body.slice(0, bodyEnd),
-        step: stepMatch ? stepMatch[1] : '',
-    };
-}
-
 function createToolDisclosure(contentDiv, text, options = {}) {
-    const parsed = parseToolOutputText(text);
-    const rawToolName = options.toolName || parsed.toolName || '';
-    const step = options.step || parsed.step || '';
-    const callIndex = Number(options.callIndex);
-    const callCount = Number(options.callCount);
+    const { toolName, step, call, output, preview } = parseToolOutput(text, options);
     const status = normalizeToolStatus(options.toolStatus);
-    const outputText = options.kind === 'tool-status' ? text || '' : parsed.body;
-    const formattedBody = formatToolJsonBody(outputText);
-    const formattedToolCall = formatToolJsonBody(options.toolCallText);
-    const displayName = sanitizeToolName(rawToolName);
+    const displayName = sanitizeToolName(toolName);
     const regionId = createPrefixedId(TOOL_DISCLOSURE_PREFIX);
     // Progress updates re-render the card; keep the user's expanded state
     // instead of collapsing it under them.
@@ -216,8 +164,10 @@ function createToolDisclosure(contentDiv, text, options = {}) {
             .querySelector(':scope > .tool-disclosure')
             ?.classList.contains('tool-disclosure-expanded') === true;
     const expanded = wasExpanded || options.isCollapsed === false;
-    const hasOutput = formattedBody.trim().length > 0;
+    const hasOutput = String(output || '').trim().length > 0;
     const durationText = formatDurationMs(options.toolDurationMs);
+    const callIndex = Number(options.callIndex);
+    const callCount = Number(options.callCount);
 
     contentDiv.innerHTML = '';
 
@@ -249,8 +199,15 @@ function createToolDisclosure(contentDiv, text, options = {}) {
     main.appendChild(title);
     main.appendChild(badge);
 
+    if (preview) {
+        const previewSpan = document.createElement('span');
+        previewSpan.className = 'tool-disclosure-preview';
+        previewSpan.textContent = preview;
+        main.appendChild(previewSpan);
+    }
+
     toggle.appendChild(arrow);
-    toggle.appendChild(createToolIcon(rawToolName));
+    toggle.appendChild(createToolIcon(toolName));
     toggle.appendChild(main);
 
     const body = document.createElement('div');
@@ -274,32 +231,32 @@ function createToolDisclosure(contentDiv, text, options = {}) {
         body.appendChild(meta);
     }
 
-    if (formattedToolCall) {
-        const call = document.createElement('div');
-        call.className = 'tool-call-body';
+    if (call) {
+        const callBlock = document.createElement('div');
+        callBlock.className = 'tool-call-body';
         const label = document.createElement('div');
         label.className = 'tool-block-label';
         label.textContent = t('toolCallLabel');
         const pre = document.createElement('pre');
         pre.className = 'tool-call-code';
-        pre.textContent = formattedToolCall;
-        call.appendChild(label);
-        call.appendChild(pre);
-        body.appendChild(call);
+        pre.textContent = call;
+        callBlock.appendChild(label);
+        callBlock.appendChild(pre);
+        body.appendChild(callBlock);
     }
 
     if (hasOutput) {
-        const output = document.createElement('div');
-        output.className = 'tool-output-body';
+        const outputBlock = document.createElement('div');
+        outputBlock.className = 'tool-output-body';
         const label = document.createElement('div');
         label.className = 'tool-block-label';
         label.textContent = t('toolOutputLabel');
         const pre = document.createElement('pre');
         pre.className = 'tool-output-text';
-        pre.textContent = formattedBody;
-        output.appendChild(label);
-        output.appendChild(pre);
-        body.appendChild(output);
+        pre.textContent = output;
+        outputBlock.appendChild(label);
+        outputBlock.appendChild(pre);
+        body.appendChild(outputBlock);
     }
 
     const setExpanded = (nextExpanded) => {
@@ -385,6 +342,36 @@ function renderStreamingArtifact(contentDiv, split, options) {
     });
 }
 
+function renderAnswer(contentDiv, text, options) {
+    let html;
+    try {
+        html = transformMarkdown(text);
+    } catch (error) {
+        console.error('[Gemini Nexus] Markdown render failed, falling back to text', error);
+        html = escapeHtml(typeof text === 'string' ? text : '');
+    }
+    contentDiv.innerHTML = html;
+    renderMessageMath(contentDiv);
+
+    // A stream re-renders on every token. Skip the full artifact scan for prose.
+    const artifactsEnabled = options.enhanceArtifacts !== false;
+    const hasCodeBlocks =
+        artifactsEnabled &&
+        (contentDiv.matches?.('.code-block-wrapper') === true ||
+            contentDiv.querySelector?.('.code-block-wrapper') !== null);
+    if (!hasCodeBlocks) return;
+    const deferErrors = options.isStreaming === true && options.isFinal !== true;
+    try {
+        enhanceLiveArtifacts(contentDiv, {
+            deferMermaidErrors: deferErrors,
+            deferGraphvizErrors: deferErrors,
+        });
+    } catch (error) {
+        // Keep the message readable even if its preview fails.
+        console.error('[Gemini Nexus] Artifact enhancement failed', error);
+    }
+}
+
 // Helper: Render Markdown/Math/Text into an element
 export function renderContent(contentDiv, text, role, options = {}) {
     // Reasoning blocks opt out of Live Artifacts: their scratch code should not
@@ -408,66 +395,8 @@ export function renderContent(contentDiv, text, role, options = {}) {
             ...options,
             kind: role,
         });
-        return;
-    }
-
-    if (role === 'ai') {
-        let html;
-        try {
-            html = transformMarkdown(text);
-        } catch (error) {
-            // transformMarkdown already falls back internally; this guards
-            // test doubles and future renderers that throw instead.
-            console.error('[Gemini Nexus] Markdown render failed, falling back to text', error);
-            html = escapeHtml(typeof text === 'string' ? text : '');
-        }
-        contentDiv.innerHTML = html;
-
-        // Streaming re-renders the full text per token: skip the expensive
-        // post-passes when they cannot match anything. All four math
-        // delimiters ($$, $, \(, \[) contain '$' or '\', so rendered text
-        // without either cannot produce math (entities included, since we test
-        // the decoded textContent rather than the raw input).
-        if (
-            typeof renderMathInElement !== 'undefined' &&
-            /[$\\]/.test(contentDiv.textContent || '')
-        ) {
-            try {
-                renderMathInElement(contentDiv, {
-                    delimiters: [
-                        { left: '$$', right: '$$', display: true },
-                        { left: '$', right: '$', display: false },
-                        { left: '\\(', right: '\\)', display: false },
-                        { left: '\\[', right: '\\]', display: true },
-                    ],
-                    throwOnError: false,
-                });
-            } catch (error) {
-                // Math is progressive enhancement; never let it take down
-                // the already-rendered message.
-                console.error('[Gemini Nexus] Math rendering failed', error);
-            }
-        }
-
-        // enhanceLiveArtifacts only visits .code-block-wrapper nodes; a plain
-        // prose message pays for a full subtree scan otherwise, every token.
-        // Reasoning blocks opt out: they are scratch content, not artifacts.
-        const artifactsEnabled = options.enhanceArtifacts !== false;
-        const hasCodeBlocks =
-            artifactsEnabled &&
-            (contentDiv.matches?.('.code-block-wrapper') === true ||
-                contentDiv.querySelector?.('.code-block-wrapper') !== null);
-        if (hasCodeBlocks) {
-            try {
-                enhanceLiveArtifacts(contentDiv, {
-                    deferMermaidErrors: options.isStreaming === true && options.isFinal !== true,
-                    deferGraphvizErrors: options.isStreaming === true && options.isFinal !== true,
-                });
-            } catch (error) {
-                // Artifact previews are additive; a bad fence must not blank the message.
-                console.error('[Gemini Nexus] Artifact enhancement failed', error);
-            }
-        }
+    } else if (role === 'ai') {
+        renderAnswer(contentDiv, text, options);
     } else {
         // User message OR fallback if marked not loaded yet
         contentDiv.innerText = text;

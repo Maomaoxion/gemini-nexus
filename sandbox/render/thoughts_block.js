@@ -21,7 +21,7 @@ function getThoughtsStartedAtFromOptions(options) {
     return null;
 }
 
-export function createThoughtsBlock(initialThoughts = '', options = {}, onStateChange = () => {}) {
+export function createThoughtsBlock(initialThoughts = '', options = {}) {
     const root = document.createElement('div');
     root.className = 'thoughts-container';
     root.hidden = !hasDisplayableThoughts(initialThoughts);
@@ -43,7 +43,7 @@ export function createThoughtsBlock(initialThoughts = '', options = {}, onStateC
     const content = document.createElement('div');
     content.id = regionId;
     content.className = 'thoughts-content';
-    renderContent(content, initialThoughts || '', 'ai', { enhanceArtifacts: false });
+    let renderedThoughts = '';
 
     toggle.appendChild(arrow);
     toggle.appendChild(status);
@@ -51,7 +51,6 @@ export function createThoughtsBlock(initialThoughts = '', options = {}, onStateC
     root.appendChild(content);
 
     let currentThoughts = initialThoughts || '';
-    let renderedThoughts = currentThoughts;
     let startedAt = getThoughtsStartedAtFromOptions(options);
     let durationSeconds = Number.isFinite(options.thoughtsDurationSeconds)
         ? options.thoughtsDurationSeconds
@@ -99,13 +98,20 @@ export function createThoughtsBlock(initialThoughts = '', options = {}, onStateC
         statusTimer = null;
     };
 
+    // Most history stays collapsed. Render just the latest text on expansion.
+    const renderIfExpanded = () => {
+        if (!expanded || renderedThoughts === currentThoughts) return;
+        renderContent(content, currentThoughts, 'ai', { enhanceArtifacts: false });
+        renderedThoughts = currentThoughts;
+    };
+
     const setExpanded = (nextExpanded) => {
         expanded = Boolean(nextExpanded);
         root.classList.toggle('thoughts-expanded', expanded);
         toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
         toggle.setAttribute('aria-label', expanded ? t('thoughtsCollapse') : t('thoughtsExpand'));
         content.hidden = !expanded;
-        if (expanded) renderThoughts(currentThoughts);
+        renderIfExpanded();
     };
 
     const startStatusTimer = () => {
@@ -122,7 +128,7 @@ export function createThoughtsBlock(initialThoughts = '', options = {}, onStateC
     const finish = () => {
         if (finished) return;
         finished = true;
-        durationSeconds = startedAt ? (Date.now() - startedAt) / 1000 : (durationSeconds ?? 0);
+        durationSeconds ??= startedAt ? (Date.now() - startedAt) / 1000 : 0;
         stopStatusTimer();
         setExpanded(false);
     };
@@ -134,21 +140,19 @@ export function createThoughtsBlock(initialThoughts = '', options = {}, onStateC
     const update = (nextThoughts, state = {}) => {
         if (nextThoughts !== undefined) {
             currentThoughts = nextThoughts || '';
-            renderThoughts(currentThoughts);
+            renderIfExpanded();
         }
 
         const hasThoughts = hasDisplayableThoughts(currentThoughts);
         setVisible(hasThoughts);
         if (!hasThoughts) {
             stopStatusTimer();
-            onStateChange();
             return;
         }
 
         if (state.isFinal || state.hasDisplayableText) {
             finish();
             updateStatus(false);
-            onStateChange();
             return;
         }
 
@@ -157,22 +161,20 @@ export function createThoughtsBlock(initialThoughts = '', options = {}, onStateC
                 startedAt = getThoughtsStartedAtFromOptions(state) || Date.now();
             }
             updateStatus(true);
+            if (!statusTimer) setExpanded(true);
             startStatusTimer();
-            setExpanded(true);
-            onStateChange();
             return;
         }
 
         stopStatusTimer();
         updateStatus(false);
-        onStateChange();
     };
 
     toggle.addEventListener('click', () => {
         setExpanded(!expanded);
     });
 
-    setExpanded(options.isStreaming && hasDisplayableThoughts(currentThoughts));
+    setExpanded(false);
 
     return {
         root,

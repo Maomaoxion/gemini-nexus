@@ -16,29 +16,18 @@ import {
     stripToolCallMarkup,
 } from '../../../../shared/text/tool_call_text.js';
 import { hasInlinePageSnapshot } from '../../../control/snapshot/marker.js';
+import { ToolDispatcher } from '../../../control/dispatcher.js';
 import { SnapshotManager } from '../../../control/snapshot/index.js';
-import { CONTROL_TOOL_SCHEMAS, DEBUG_TOOL_SCHEMAS } from '../../../tools/tool_schemas.js';
+import { DEBUG_TOOL_SCHEMAS } from '../../../tools/tool_schemas.js';
 import { buildToolNamePattern } from '../../../tools/tool_names.js';
 
-function createIntermediateAiResult(result) {
-    const split = splitToolCallFromText(result?.text || '');
-
+export function createIntermediateAiResult(result) {
+    const { displayText } = splitToolCallFromText(result?.text || '');
     return {
         ...result,
-        text: split.hasToolCall ? split.displayText : result?.text || '',
+        text: displayText,
         thoughts: result?.thoughts || null,
-        thoughtsDurationSeconds: result?.thoughtsDurationSeconds,
         sources: result?.sources || null,
-        images: result?.images,
-        thoughtSignature: result?.thoughtSignature,
-        context: result?.context,
-    };
-}
-
-function createCopySuppressedIntermediateAiResult(result) {
-    const intermediate = createIntermediateAiResult(result);
-    return {
-        ...intermediate,
         suppressCopy: true,
     };
 }
@@ -67,13 +56,13 @@ export function buildToolContinuationPrompt(toolName, output, language) {
 }
 
 // Tool names the agent is expected to emit as JSON when browser control is on.
-const BROWSER_TOOL_NAME_PATTERN = buildToolNamePattern(CONTROL_TOOL_SCHEMAS);
+const BROWSER_TOOL_NAME_PATTERN = new RegExp([...ToolDispatcher.LOCAL_TOOL_NAMES].join('|'), 'i');
 
 // Future-tense / intent phrasing (zh + en) that often precedes a tool call.
 // Note: bare 「现在」 is NOT matched (avoids "页面现在显示了下载按钮" false positives);
 // require 现在会/将/就, or 我将 / 我现在, etc.
 const ACTION_INTENT_PATTERN =
-    /(?:我将|我现在|我先|接下来|现在(?:会|将|就)|下一步|准备|立刻|立即|I(?:'ll| will)|I am going to|I'm going to|Next(?: step)?,?\s*I(?:'ll| will)|Let me)\b/i;
+    /(?:我将|我现在(?!(?:已|看|能看|可以看))|我先|接下来|现在(?:会|将|就)|下一步|准备(?:要|去|点击|填写|打开)|立刻|立即)|(?:I(?:'ll| will)|I am going to|I'm going to|Next(?: step)?,?\s*I(?:'ll| will)|Let me)\b/i;
 
 // Chinese action verbs the model often uses instead of English tool names
 // (e.g. "我将点击 uid=8_67" without saying `click`).
@@ -104,18 +93,16 @@ const UID_PATTERN = /\buid\s*=\s*[\w.-]+/i;
  */
 export function looksLikeUnexecutedBrowserActionPlan(text) {
     const value = typeof text === 'string' ? text.trim() : '';
-    if (!value || value.length < 12) return false;
+    if (!value) return false;
     if (parseToolCommand(value)) return false;
     if (TASK_COMPLETE_PATTERN.test(value)) return false;
 
-    const hasToolName = TOOL_USAGE_PATTERN.test(value) || BROWSER_TOOL_NAME_PATTERN.test(value);
+    if (TOOL_USAGE_PATTERN.test(value)) return true;
     const hasZhVerb = ZH_ACTION_VERB_PATTERN.test(value);
     const hasIntent = ACTION_INTENT_PATTERN.test(value);
     const hasUid = UID_PATTERN.test(value);
 
-    // Prefer strong signal: intent + tool, or backticked/explicit tool usage.
-    if (TOOL_USAGE_PATTERN.test(value)) return true;
-    if (hasIntent && hasToolName) return true;
+    if (hasIntent && BROWSER_TOOL_NAME_PATTERN.test(value)) return true;
 
     // Chinese: "我将点击 … uid=8_67" without an English tool name.
     if (hasIntent && hasZhVerb) return true;
@@ -199,28 +186,18 @@ export function buildDebugNarrationNudgePrompt(language) {
 
 /** Intermediate AI row for a narration-only step (no tool JSON yet). */
 export function createNarrationIntermediateAiResult(result) {
-    return createCopySuppressedIntermediateAiResult(result);
+    return createIntermediateAiResult(result);
 }
 
 export function getToolResultsFiles(toolResults) {
     return toolResults.flatMap((result) => (Array.isArray(result.files) ? result.files : []));
 }
 
-function getPrimaryToolResult(toolResults) {
-    return Array.isArray(toolResults) && toolResults.length > 0 ? toolResults[0] : null;
-}
-
-function getToolResultOutputForDisplay(toolResult) {
-    return typeof toolResult?.output === 'string'
-        ? toolResult.output
-        : String(toolResult?.output ?? '');
-}
-
-function buildTextToolResult(toolResult, outputForModel) {
+function buildTextToolResult(toolResult) {
     if (!toolResult) return null;
     return {
         ...toolResult,
-        outputForModel,
+        outputForModel: toolResult.output || '',
         officialResponseParts: null,
         officialResponseBatchId: null,
         results: [toolResult],
@@ -228,12 +205,14 @@ function buildTextToolResult(toolResult, outputForModel) {
 }
 
 function buildNativeToolResult(toolResults, responseBatchId, includeOfficialParts = true) {
-    const primary = getPrimaryToolResult(toolResults);
+    // Only the last browser action can describe the currently controlled tab.
+    const primary =
+        toolResults.findLast((entry) => entry.source === 'browser_control') ?? toolResults[0];
     if (!primary) return null;
 
     return {
         ...primary,
-        outputForModel: getToolResultOutputForDisplay(primary),
+        outputForModel: String(primary.output ?? ''),
         // functionResponse parts and their batch id only apply to Gemini
         // official native function calls; tagging OpenAI/Anthropic results
         // with them makes the next request strip the tool-output rows from
@@ -265,7 +244,7 @@ export async function executePendingToolResult({
     request,
     loopCount,
     toolExecutor,
-    onUpdate,
+    options = {},
 }) {
     const toolsEnabled =
         request.enableBrowserControl || request.enableMcpTools || request.enableDebugTools;
@@ -273,18 +252,19 @@ export async function executePendingToolResult({
     const pendingToolCommand =
         toolsEnabled && !pendingNativeCalls ? parseToolCommand(result.text || '') : null;
 
-    if (pendingToolCommand && request.sessionId) {
-        await appendAiMessageIfDisplayable(
-            request.sessionId,
-            createCopySuppressedIntermediateAiResult(result)
-        );
+    if (!options.isCancelled?.() && pendingToolCommand && request.sessionId) {
+        await appendAiMessageIfDisplayable(request.sessionId, createIntermediateAiResult(result));
     }
 
-    if (!toolsEnabled) return { toolResult: null, pendingNativeCalls };
+    if (!toolsEnabled || options.isCancelled?.()) return { toolResult: null, pendingNativeCalls };
 
     if (pendingNativeCalls) {
         const batchId = createFunctionResponseBatchId(request.sessionId, loopCount + 1);
-        const toolResults = await toolExecutor.executeFunctionCalls(result.functionCalls, request);
+        const toolResults = await toolExecutor.executeFunctionCalls(
+            result.functionCalls,
+            request,
+            options
+        );
         const includeOfficialParts = Boolean(result?.officialContent);
         return {
             toolResult: buildNativeToolResult(toolResults, batchId, includeOfficialParts),
@@ -292,9 +272,15 @@ export async function executePendingToolResult({
         };
     }
 
-    const textToolResult = await toolExecutor.executeIfPresent(result.text, request, onUpdate);
+    if (!pendingToolCommand) return { toolResult: null, pendingNativeCalls };
+    const textToolResult = await toolExecutor.executeCommand(
+        pendingToolCommand,
+        request,
+        result.text,
+        options
+    );
     return {
-        toolResult: buildTextToolResult(textToolResult, textToolResult?.output || ''),
+        toolResult: buildTextToolResult(textToolResult),
         pendingNativeCalls,
     };
 }
@@ -304,6 +290,7 @@ export async function injectBrowserControlSnapshot({
     outputForModel,
     request,
     controlManager,
+    options = {},
 }) {
     const snapshotSkippedTools = ['take_snapshot', 'list_pages'];
     // On success: always attach a fresh tree so the model continues from current DOM.
@@ -313,6 +300,7 @@ export async function injectBrowserControlSnapshot({
     const failedUidRecovery =
         toolResult.status === 'failed' && SnapshotManager.isUidResolutionError(outputForModel);
     if (
+        options.isCancelled?.() ||
         toolResult.source !== 'browser_control' ||
         (toolResult.status === 'failed' && !failedUidRecovery) ||
         !request.enableBrowserControl ||
@@ -326,17 +314,15 @@ export async function injectBrowserControlSnapshot({
     let snapshotError = null;
     try {
         const targetTabId = controlManager.getTargetTabId();
+        if (!targetTabId) return outputForModel;
         let urlInfo = '';
-        if (targetTabId) {
-            try {
-                const tab = await chrome.tabs.get(targetTabId);
-                urlInfo = `[Current URL]: ${tab.url}\n`;
-            } catch {
-                // 静默降级:locked tab 已关闭时省略 URL 信息
-            }
-        }
-
-        const snapshot = await controlManager.getSnapshot();
+        const tab = await chrome.tabs.get(targetTabId);
+        if (tab.url) urlInfo = `[Current URL]: ${tab.url}\n`;
+        const expired = () =>
+            options.isCancelled?.() || controlManager.getTargetTabId() !== targetTabId;
+        if (expired()) return outputForModel;
+        const snapshot = await controlManager.getSnapshot(options);
+        if (expired()) return outputForModel;
         if (snapshot && typeof snapshot === 'string' && !snapshot.startsWith('Error')) {
             return `${outputForModel}\n\n${urlInfo}[Updated Page Accessibility Tree]:\n\`\`\`text\n${snapshot}\n\`\`\`\n`;
         }
@@ -360,14 +346,13 @@ export async function injectBrowserControlSnapshot({
 export function updateBrowserControlFunctionResponses(toolResult, outputForModel) {
     if (toolResult.source !== 'browser_control') return toolResult;
 
+    const results = toolResult.results || [toolResult];
+    const lastBrowserIndex = results.findLastIndex((entry) => entry.source === 'browser_control');
     return {
         ...toolResult,
         officialResponseParts: createOfficialFunctionResponseParts(
-            (toolResult.results || [toolResult]).map((toolResultEntry) => {
-                if (
-                    toolResultEntry?.source !== 'browser_control' ||
-                    toolResultEntry.toolName !== toolResult.toolName
-                ) {
+            results.map((toolResultEntry, index) => {
+                if (index !== lastBrowserIndex) {
                     return toolResultEntry;
                 }
                 return {
@@ -386,6 +371,7 @@ export async function persistToolOutputMessages({
     loopCount,
     pendingNativeCalls,
     sendRuntimeMessage,
+    isCancelled,
 }) {
     if (!request.sessionId) return null;
 
@@ -395,6 +381,7 @@ export async function persistToolOutputMessages({
     const textToolCallText = toolCallSplit.toolCallText || result.text || '';
 
     for (const [index, toolResultEntry] of toolResults.entries()) {
+        if (isCancelled?.()) return null;
         const entryFiles = Array.isArray(toolResultEntry.files) ? toolResultEntry.files : [];
         const historyImages = entryFiles.length ? entryFiles.map((file) => file.base64) : null;
         const entryToolCallText = pendingNativeCalls
@@ -412,6 +399,7 @@ export async function persistToolOutputMessages({
 
         await sendRuntimeMessage({
             action: 'TOOL_OUTPUT_MESSAGE',
+            requestId: request.requestId,
             sessionId: request.sessionId,
             toolName: toolResultEntry.toolName,
             text: toolResultEntry.output,
@@ -428,6 +416,7 @@ export async function persistToolOutputMessages({
             toolCallId,
         });
 
+        if (isCancelled?.()) return null;
         toolOutputMessages.push({
             role: 'user',
             text: userMessageText,

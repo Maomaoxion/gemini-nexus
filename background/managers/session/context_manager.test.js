@@ -49,6 +49,26 @@ describe('prepareManagedContext', () => {
         resolveContextWindow.mockResolvedValue({ tokens: 128000, source: 'default' });
     });
 
+    it('never persists a partial summary after cancellation or reports it as a failure', async () => {
+        const controller = new AbortController();
+        sendOfficialMessage.mockImplementationOnce(async () => {
+            controller.abort();
+            return { text: 'partial' };
+        });
+        const notify = vi.fn();
+        await expect(
+            prepareManagedContext(
+                { sessionId: 'session' },
+                { provider: 'official', contextMode: 'summary', contextRecentTurns: 1 },
+                [user('question'), ai('answer')],
+                controller.signal,
+                notify
+            )
+        ).rejects.toMatchObject({ name: 'AbortError' });
+        expect(notify).toHaveBeenCalledExactlyOnceWith('compressing', { recentTurns: 1 });
+        expect(updateSessionContextSummary).not.toHaveBeenCalled();
+    });
+
     it('passes through web provider history without compression', async () => {
         const history = [user('one'), ai('two')];
 
@@ -148,8 +168,8 @@ describe('prepareManagedContext', () => {
                 updatedAt: expect.any(Number),
             })
         );
-        expect(onStatus).toHaveBeenCalledWith('compressing');
-        expect(onStatus).toHaveBeenCalledWith('compressed');
+        expect(onStatus).toHaveBeenCalledWith('compressing', { recentTurns: 10 });
+        expect(onStatus).toHaveBeenCalledWith('compressed', { recentTurns: 10 });
         expect(result).toEqual({
             history: [
                 {
@@ -187,6 +207,92 @@ describe('prepareManagedContext', () => {
                 text: '[Hidden compressed conversation history]\ncompressed summary',
             },
         ]);
+    });
+
+    it('trims to recent turns if the first compression fails', async () => {
+        const history = [user('old'), ai('answer'), user('new'), ai('latest')];
+        const onStatus = vi.fn();
+        sendOfficialMessage.mockRejectedValueOnce(new Error('unavailable'));
+        const result = await prepareManagedContext(
+            { sessionId: 'first', systemInstruction: 'system' },
+            { provider: 'official', contextMode: 'summary', contextRecentTurns: 1 },
+            history,
+            null,
+            onStatus
+        );
+        expect(result).toEqual({ history: history.slice(2), systemInstruction: 'system' });
+        expect(onStatus.mock.calls).toEqual([
+            ['compressing', { recentTurns: 1 }],
+            ['compression_failed', { recentTurns: 1 }],
+        ]);
+        expect(updateSessionContextSummary).not.toHaveBeenCalled();
+    });
+
+    it('keeps the previous summary and every unsummarized turn when recompression fails', async () => {
+        const history = [user('old'), ai('answer'), user('one'), ai('two'), user('three')];
+        getSessionContextSummary.mockResolvedValue({ text: 'existing', sourceMessageCount: 2 });
+        sendOfficialMessage.mockResolvedValueOnce({ text: '  ' });
+        const result = await prepareManagedContext(
+            { sessionId: 'cached' },
+            { provider: 'official', contextMode: 'summary', contextRecentTurns: 1 },
+            history
+        );
+        expect(result.history).toEqual([
+            user('[Hidden compressed conversation history]\nexisting'),
+            ...history.slice(2),
+        ]);
+        expect(updateSessionContextSummary).not.toHaveBeenCalled();
+    });
+
+    it('counts original messages and preserves the latest function batch on recompression', async () => {
+        const toolResult = {
+            officialContent: { role: 'user', parts: [{ functionResponse: { name: 'lookup' } }] },
+            officialFunctionResponseBatchId: 'batch-2',
+        };
+        const history = [
+            user('omitted'),
+            ai('omitted'),
+            user('new'),
+            ai('call'),
+            user('result', toolResult),
+        ];
+        getSessionContextSummary.mockResolvedValue({ text: 'prior', sourceMessageCount: 2 });
+        const result = await prepareManagedContext(
+            { sessionId: 'cached-batch' },
+            { provider: 'official', contextMode: 'summary', contextRecentTurns: 1 },
+            history
+        );
+        const [prompt] = sendOfficialMessage.mock.calls[0];
+        expect(prompt).toContain('prior');
+        expect(prompt).toContain('new');
+        expect(prompt).not.toContain('omitted');
+        expect(result.history).toEqual([
+            user('[Hidden compressed conversation history]\ncompressed summary', toolResult),
+        ]);
+        expect(updateSessionContextSummary).toHaveBeenCalledWith(
+            'cached-batch',
+            expect.objectContaining({ sourceMessageCount: history.length })
+        );
+    });
+
+    it('reuses a matching summary saved by another request just before compression', async () => {
+        getSessionContextSummary.mockResolvedValueOnce(null).mockResolvedValueOnce({
+            text: '[Hidden compressed conversation history]\nalready saved',
+            sourceMessageCount: 2,
+        });
+        const result = await prepareManagedContext(
+            { sessionId: 'concurrent' },
+            { provider: 'official', contextMode: 'summary', contextRecentTurns: 1 },
+            [user('question'), ai('answer')]
+        );
+        expect(result.history).toEqual([
+            user('[Hidden compressed conversation history]\nalready saved'),
+        ]);
+        expect(updateSessionContextSummary).toHaveBeenCalledWith('concurrent', {
+            text: 'already saved',
+            sourceMessageCount: 2,
+        });
+        expect(sendOfficialMessage).not.toHaveBeenCalled();
     });
 
     it('includes legacy image markers in compression prompts', async () => {
@@ -294,7 +400,7 @@ describe('prepareManagedContext', () => {
         const history = [user('x'.repeat(20000)), ai('y'.repeat(20000)), user('tail')];
 
         const first = await prepareManagedContext(
-            { sessionId: 'session-1', model: 'gemini-summary' },
+            { sessionId: 'session-fallback', model: 'gemini-summary' },
             officialSettings(),
             history,
             null,
@@ -303,15 +409,34 @@ describe('prepareManagedContext', () => {
 
         expect(first.history.length).toBeGreaterThan(0);
         expect(first.history.at(-1).text).toBe('tail');
-        expect(onStatus).toHaveBeenCalledWith('compression_failed');
+        expect(onStatus).toHaveBeenCalledWith('compression_failed', { recentTurns: 10 });
 
         const second = await prepareManagedContext(
-            { sessionId: 'session-1', model: 'gemini-summary' },
+            { sessionId: 'session-fallback', model: 'gemini-summary' },
             officialSettings(),
             history
         );
 
         expect(sendOfficialMessage).toHaveBeenCalledTimes(1);
         expect(second.history.at(-1).text).toBe('tail');
+    });
+
+    it('compresses with the same GLM minimum effort as the chat request', async () => {
+        await prepareManagedContext(
+            { sessionId: 'session-1', model: 'glm-5.4', systemInstruction: 'system' },
+            {
+                provider: 'zhipu',
+                contextMode: 'summary',
+                contextRecentTurns: 2,
+                dedicatedApiProviders: {
+                    zhipu: { apiKey: 'test', model: 'glm-5.2, glm-5.4', thinkingLevel: 'minimal' },
+                },
+            },
+            [user('first'), ai('first answer'), user('last'), ai('last answer')]
+        );
+        expect(sendOpenAIMessage.mock.calls[0][3]).toMatchObject({
+            model: 'glm-5.4',
+            chatPayload: { thinking: { type: 'enabled' }, reasoning_effort: 'low' },
+        });
     });
 });

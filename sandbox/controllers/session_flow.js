@@ -9,46 +9,117 @@ import {
     saveSessionsToStorage,
 } from '../../shared/messaging/index.js';
 import { hasDisplayableText, hasDisplayableThoughts } from '../core/displayable_content.js';
-import { stripToolCallMarkup } from '../../shared/text/tool_call_text.js';
 import { t } from '../core/i18n.js';
 import {
     buildSessionExportFilename,
     buildSessionTextExport,
     serializeSessionForExport,
 } from '../core/session_export.js';
-import { isToolOutputText, parseToolOutputHeader } from '../../shared/text/tool_call_text.js';
+import {
+    isToolOutputText,
+    parseToolOutputHeader,
+    stripToolCallMarkup,
+} from '../../shared/text/tool_call_text.js';
 
 export class SessionFlowController {
     constructor(sessionManager, uiController, appController) {
         this.sessionManager = sessionManager;
         this.ui = uiController;
         this.app = appController;
+        // Unsent text and file data stay in this panel only, never in history.
+        this.drafts = new Map();
+        this.draftTabId = null;
+    }
+
+    draftKey(sessionId, tabId) {
+        return sessionId || `draft:${tabId ?? 'global'}`;
+    }
+
+    interruptCapture() {
+        const capture = this.app.imageManager?.draft?.capture;
+        if (!capture || capture.interrupted) return;
+        capture.interrupted = true;
+        if (!this.app.isGenerating) this.ui.updateStatus('');
+    }
+
+    changeComposer(sessionId, { discardCurrent = false } = {}) {
+        const previousId = this.sessionManager.currentSessionId;
+        const previousKey = this.draftKey(previousId, this.draftTabId);
+        const nextTabId = this.app.sidePanelScope === 'global' ? null : this.app.currentTabId;
+        const nextKey = this.draftKey(sessionId, nextTabId);
+        if (!discardCurrent && previousKey === nextKey) return;
+
+        const input = this.ui.inputFn;
+        const images = this.app.imageManager;
+        const attachments = images?.draft;
+        // A capture that outlives a tab or conversation switch becomes a draft attachment.
+        this.interruptCapture();
+        if (
+            !discardCurrent &&
+            (input?.value ||
+                attachments?.files.length ||
+                attachments?.capture ||
+                attachments?.selectionId)
+        ) {
+            this.drafts.set(previousKey, { text: input?.value || '', attachments });
+        }
+        this.draftTabId = nextTabId;
+        const next = this.drafts.get(nextKey);
+        this.drafts.delete(nextKey);
+        this.ui.resetInput();
+        images?.restoreDraft?.(next?.attachments);
+        if (input && next?.text) {
+            input.value = next.text;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+    }
+
+    pruneDrafts() {
+        for (const key of this.drafts.keys()) {
+            if (!key.startsWith('draft:') && !this.sessionManager.getSessionById(key)) {
+                this.drafts.delete(key);
+            }
+        }
+    }
+
+    findRequestDraft(id) {
+        if (!id) return null;
+        const active = this.app.imageManager?.draft;
+        const contains = (draft) =>
+            draft?.capture?.requestId === id ||
+            draft?.selectionId === id ||
+            draft?.files.some((file) => file.requestId === id);
+        if (contains(active)) return { attachments: active };
+        for (const draft of this.drafts.values()) {
+            if (contains(draft.attachments)) return draft;
+        }
+        return null;
     }
 
     handleNewChat() {
-        this.enterDraft();
+        this.enterDraft({ discardCurrent: !this.sessionManager.currentSessionId });
     }
 
-    enterDraft() {
+    enterDraft(options = {}) {
+        this.changeComposer(null, options);
         this.app.messageHandler.resetStream();
         this.sessionManager.enterDraft();
         this.app.boundSessionId = null;
         this.app.saveCurrentTabSessionBinding(null);
         sendToBackground({ action: 'RESET_CONTEXT' });
         this.ui.clearChatHistory();
-        this.ui.resetInput();
         this.refreshHistoryUI();
     }
 
     switchToSession(sessionId, options = {}) {
-        const previousSessionId = this.sessionManager.currentSessionId;
-        const isSameSession = previousSessionId === sessionId;
+        const session = this.sessionManager.getSessionById(sessionId);
+        if (!session) return;
+        const isSameSession =
+            this.sessionManager.currentSessionId === sessionId && !options.discardCurrent;
+        this.changeComposer(sessionId, options);
 
         this.app.messageHandler.resetStream();
         this.sessionManager.setCurrentId(sessionId);
-
-        const session = this.sessionManager.getCurrentSession();
-        if (!session) return;
 
         this.ui.clearChatHistory();
         const historyDiv = this.ui.historyDiv;
@@ -144,6 +215,11 @@ export class SessionFlowController {
                         thoughts: message.thoughts,
                         sources: message.sources,
                         suppressCopy: message.suppressCopy === true,
+                        ...(message.webSent === true && {
+                            isError: true,
+                            webSent: true,
+                            retryable: false,
+                        }),
                         isCollapsed: true,
                         thoughtsDurationSeconds: message.thoughtsDurationSeconds,
                         autoScroll: false,
@@ -183,10 +259,7 @@ export class SessionFlowController {
         this.app.boundSessionId = sessionId;
         this.app.saveCurrentTabSessionBinding(sessionId);
 
-        // Only sync background auth context when actually changing sessions
-        // (or when forced). Re-selecting the current session must not fire
-        // RESET_CONTEXT — that clears live Web tokens and rotates multi-account
-        // pointers. New-chat still uses enterDraft() which always resets.
+        // Reselecting the open session must preserve the background context.
         if (!isSameSession || options.forceContextSync === true) {
             if (session.context) {
                 sendToBackground({
@@ -200,7 +273,6 @@ export class SessionFlowController {
         }
 
         this.refreshHistoryUI();
-        this.ui.resetInput();
     }
 
     refreshHistoryUI() {
@@ -310,28 +382,21 @@ export class SessionFlowController {
     }
 
     handleDeleteSession(sessionId) {
+        if (this.app.generatingSessionId === sessionId) this.app.prompt.cancel();
+        this.drafts.delete(sessionId);
         const switchNeeded = this.sessionManager.deleteSession(sessionId);
         saveSessionsToStorage(this.sessionManager.getPersistableSessions(), {
             type: 'deleteSession',
             sessionId,
         });
 
-        // If we deleted the session that is currently generating, drop the
-        // generating-session guard so the partial reply is not silently
-        // discarded by isGeneratingSessionMessage() — and any late stream
-        // update / GEMINI_REPLY for the deleted session is ignored cleanly
-        // rather than filtered into the void. We do NOT keep the partial
-        // streaming bubble (it belongs to a session that no longer exists),
-        // but we must not leave the UI pinned to a dead generatingSessionId.
-        if (this.app.generatingSessionId === sessionId) {
-            this.app.prompt?.forceClearGenerating?.();
-        }
-
         if (switchNeeded) {
             if (this.sessionManager.sessions.length > 0) {
-                this.switchToSession(this.sessionManager.currentSessionId);
+                this.switchToSession(this.sessionManager.currentSessionId, {
+                    discardCurrent: true,
+                });
             } else {
-                this.enterDraft();
+                this.enterDraft({ discardCurrent: true });
             }
         } else {
             this.refreshHistoryUI();
@@ -372,26 +437,23 @@ export class SessionFlowController {
         return { deletedCount, skippedGenerating };
     }
 
-    handleRenameSession(sessionId, title) {
-        if (!this.sessionManager.updateSessionTitle(sessionId, title)) return;
-
+    saveSessionField(sessionId, field) {
         saveSessionsToStorage(this.sessionManager.getPersistableSessions(), {
             type: 'updateSessionMetadata',
             sessionId,
-            fields: ['title'],
+            fields: [field],
         });
         this.refreshHistoryUI();
     }
 
+    handleRenameSession(sessionId, title) {
+        if (!this.sessionManager.updateSessionTitle(sessionId, title)) return;
+        this.saveSessionField(sessionId, 'title');
+    }
+
     handleTogglePinSession(sessionId) {
         if (!this.sessionManager.toggleSessionPinned(sessionId)) return;
-
-        saveSessionsToStorage(this.sessionManager.getPersistableSessions(), {
-            type: 'updateSessionMetadata',
-            sessionId,
-            fields: ['isPinned'],
-        });
-        this.refreshHistoryUI();
+        this.saveSessionField(sessionId, 'isPinned');
     }
 
     handleDuplicateSession(sessionId) {
@@ -475,26 +537,27 @@ export class SessionFlowController {
     }
 
     handleAddNewGroup() {
-        this.sessionManager.createGroup(t('newGroupTitle'));
-        saveGroupsToStorage(this.sessionManager.getPersistableGroups());
+        const group = this.sessionManager.createGroup(t('newGroupTitle'));
+        saveGroupsToStorage({ type: 'createGroup', group });
         this.refreshHistoryUI();
     }
 
     handleDeleteGroup(groupId) {
         if (!this.sessionManager.deleteGroup(groupId)) return;
 
-        saveGroupsToStorage(this.sessionManager.getPersistableGroups());
-        saveSessionsToStorage(this.sessionManager.getPersistableSessions(), {
-            type: 'updateSessionGroups',
-        });
+        saveGroupsToStorage({ type: 'deleteGroup', groupId });
+        this.refreshHistoryUI();
+    }
+
+    saveGroupField(groupId, field) {
+        const group = this.sessionManager.groups.find((item) => item.id === groupId);
+        saveGroupsToStorage({ type: 'updateGroup', groupId, field, value: group[field] });
         this.refreshHistoryUI();
     }
 
     handleRenameGroup(groupId, title) {
         if (!this.sessionManager.updateGroupTitle(groupId, title)) return;
-
-        saveGroupsToStorage(this.sessionManager.getPersistableGroups());
-        this.refreshHistoryUI();
+        this.saveGroupField(groupId, 'title');
     }
 
     handleMoveSessionToGroup(sessionId, groupId) {
@@ -502,14 +565,13 @@ export class SessionFlowController {
 
         saveSessionsToStorage(this.sessionManager.getPersistableSessions(), {
             type: 'updateSessionGroups',
+            sessionId,
         });
         this.refreshHistoryUI();
     }
 
     handleToggleGroupExpansion(groupId) {
         if (!this.sessionManager.toggleGroupExpansion(groupId)) return;
-
-        saveGroupsToStorage(this.sessionManager.getPersistableGroups());
-        this.refreshHistoryUI();
+        this.saveGroupField(groupId, 'isExpanded');
     }
 }

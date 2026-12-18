@@ -8,10 +8,18 @@ import {
 import {
     createDefaultMcpServer,
     getDefaultMcpUrlForTransport,
+    isMcpServerConfig,
 } from '../../../../shared/settings/connection.js';
-import { inferMcpTransport, normalizeMcpHeaders } from '../../../../shared/mcp/transport.js';
+import {
+    inferMcpTransport,
+    normalizeMcpHeaders,
+    stableMcpHeadersKey,
+} from '../../../../shared/mcp/transport.js';
 import { normalizeOpenAIWebSearchSettings } from '../../../../shared/settings/openai.js';
-import { normalizeDedicatedApiSettingsPayload } from '../../../../shared/settings/dedicated_providers.js';
+import {
+    isDedicatedApiProvider,
+    normalizeDedicatedApiSettingsPayload,
+} from '../../../../shared/settings/dedicated_providers.js';
 import { formatMcpHeaders, parseMcpHeadersText } from './mcp_header_fields.js';
 import { bindConnectionSectionEvents } from './connection_events.js';
 import { sendToBackground } from '../../../../shared/messaging/index.js';
@@ -25,8 +33,8 @@ import {
     loadDedicatedApiProviderIntoForm,
     saveDedicatedApiProviderEdits,
 } from './dedicated_api_fields.js';
-import { setProviderModelList, setProviderModelListStatus } from './provider_model_list.js';
-import { applyProviderVisibility } from './connection_visibility.js';
+import { modelIcon } from '../../model_icon.js';
+import { ModelListEditor } from './provider_model_list.js';
 import { queryConnectionElements } from './connection_elements.js';
 import { renderMcpToolsUI } from './mcp_tools_view.js';
 import { t } from '../../../core/i18n.js';
@@ -40,7 +48,7 @@ export function createMcpServerId() {
 export class ConnectionSection {
     constructor(callbacks = {}) {
         this.callbacks = callbacks || {};
-        this.elements = {};
+        this.elements = queryConnectionElements(getSettingsElement);
         this.mcpServers = [];
         this.mcpActiveServerId = null;
         this.activeProvider = null;
@@ -49,27 +57,7 @@ export class ConnectionSection {
         this.openaiThinkingLevel = DEFAULT_THINKING_LEVEL;
         this.mcpToolsCache = new Map(); // serverId -> { key, tools }
         this.mcpToolsUiState = new Map(); // serverId -> { openGroups: Set<string> }
-        this.queryElements();
-        this.bindEvents();
-    }
-
-    _makeServerId() {
-        return createMcpServerId();
-    }
-
-    _getDefaultServer() {
-        return createDefaultMcpServer(this._makeServerId());
-    }
-
-    _getDefaultUrlForTransport(transport) {
-        return getDefaultMcpUrlForTransport(transport);
-    }
-
-    queryElements() {
-        this.elements = queryConnectionElements(getSettingsElement);
-    }
-
-    bindEvents() {
+        this.modelEditor = new ModelListEditor(this.elements);
         bindConnectionSectionEvents(this);
     }
 
@@ -89,11 +77,8 @@ export class ConnectionSection {
             mcpEnabled,
         } = this.elements;
 
-        if (providerSelect) {
-            const providerValue = data?.provider || DEFAULT_PROVIDER;
-            providerSelect.value = providerValue;
-            this.updateVisibility(providerValue);
-        }
+        this.modelEditor?.reset();
+        if (providerSelect) providerSelect.value = data?.provider || DEFAULT_PROVIDER;
 
         if (officialBaseUrl)
             officialBaseUrl.value = data?.officialBaseUrl || DEFAULT_OFFICIAL_BASE_URL;
@@ -115,20 +100,22 @@ export class ConnectionSection {
         this.dedicatedApiProviders = normalizeDedicatedApiSettingsPayload(
             data?.dedicatedApiProviders
         );
-        this._loadDedicatedApiProviderIntoForm(providerSelect?.value || DEFAULT_PROVIDER);
+        this.updateVisibility(providerSelect?.value || DEFAULT_PROVIDER);
 
         if (mcpEnabled) {
             mcpEnabled.checked = data?.mcpEnabled === true;
             this.updateMcpVisibility(mcpEnabled.checked);
         }
 
-        const servers = data && Array.isArray(data.mcpServers) ? data.mcpServers : null;
+        const servers = Array.isArray(data?.mcpServers)
+            ? data.mcpServers.filter(isMcpServerConfig)
+            : [];
         const activeId =
             data && typeof data.mcpActiveServerId === 'string' ? data.mcpActiveServerId : null;
 
-        if (servers && servers.length > 0) {
+        if (servers.length > 0) {
             this.mcpServers = servers.map((serverConfig) => ({
-                id: serverConfig.id || this._makeServerId(),
+                id: serverConfig.id || createMcpServerId(),
                 name: serverConfig.name || '',
                 transport: serverConfig.transport || DEFAULT_MCP_TRANSPORT,
                 url: serverConfig.url || '',
@@ -144,11 +131,11 @@ export class ConnectionSection {
                     ? activeId
                     : this.mcpServers[0].id;
         } else {
-            const legacyUrl = data?.mcpServerUrl || '';
-            const legacyTransport = data?.mcpTransport || DEFAULT_MCP_TRANSPORT;
-            const server = this._getDefaultServer();
-            server.transport = legacyTransport;
-            server.url = legacyUrl || server.url;
+            const server = createDefaultMcpServer();
+            if (typeof data?.mcpTransport === 'string' && data.mcpTransport)
+                server.transport = data.mcpTransport;
+            if (typeof data?.mcpServerUrl === 'string' && data.mcpServerUrl)
+                server.url = data.mcpServerUrl;
             server.headers = normalizeMcpHeaders(data?.mcpHeaders);
             server.enabled = data?.mcpEnabled === true;
             this.mcpServers = [server];
@@ -178,8 +165,8 @@ export class ConnectionSection {
         } = this.elements;
 
         const provider = providerSelect ? providerSelect.value : DEFAULT_PROVIDER;
-        this._saveDedicatedApiProviderEdits(provider);
-        this._saveCurrentServerEdits();
+        saveDedicatedApiProviderEdits(this, provider);
+        if (!this._saveCurrentServerEdits() && mcpEnabled?.checked) return null;
         const servers = Array.isArray(this.mcpServers) ? this.mcpServers : [];
         const firstEnabled = servers.find(
             (serverConfig) =>
@@ -209,7 +196,7 @@ export class ConnectionSection {
             dedicatedApiProviders: this.dedicatedApiProviders,
 
             mcpEnabled: mcpEnabled ? mcpEnabled.checked === true : false,
-            mcpServers: servers,
+            mcpServers: structuredClone(servers),
             mcpActiveServerId: this.mcpActiveServerId || (servers[0] ? servers[0].id : null),
 
             mcpTransport: firstEnabled
@@ -237,16 +224,24 @@ export class ConnectionSection {
         return buildContextWindowRequest(this);
     }
 
-    updateVisibility(provider) {
-        applyProviderVisibility(this, provider);
-    }
-
     _saveDedicatedApiProviderEdits(provider = this.activeProvider) {
         saveDedicatedApiProviderEdits(this, provider);
     }
 
-    _loadDedicatedApiProviderIntoForm(provider) {
+    updateVisibility(provider) {
+        const { apiKeyContainer, webFields, officialFields, openaiFields, dedicatedApiFields } =
+            this.elements;
+        if (!apiKeyContainer) return;
+
+        if (webFields) webFields.hidden = provider !== 'web';
+        if (officialFields) officialFields.hidden = provider !== 'official';
+        if (openaiFields) openaiFields.hidden = provider !== 'openai';
+        if (dedicatedApiFields) dedicatedApiFields.hidden = !isDedicatedApiProvider(provider);
+        apiKeyContainer.hidden = provider === 'web';
         loadDedicatedApiProviderIntoForm(this, provider);
+        document.getElementById('connection-provider-icon')?.replaceChildren(modelIcon(provider));
+        this.activeProvider = provider;
+        this.modelEditor?.show(provider);
     }
 
     updateMcpVisibility(enabled) {
@@ -256,12 +251,11 @@ export class ConnectionSection {
     }
 
     _getActiveServer() {
-        if (!this.mcpServers || this.mcpServers.length === 0) return null;
-        const activeId = this.mcpActiveServerId;
-        const match = activeId
-            ? this.mcpServers.find((serverConfig) => serverConfig.id === activeId)
-            : null;
-        return match || this.mcpServers[0];
+        return (
+            this.mcpServers.find((server) => server.id === this.mcpActiveServerId) ||
+            this.mcpServers[0] ||
+            null
+        );
     }
 
     _saveCurrentServerEdits() {
@@ -278,20 +272,25 @@ export class ConnectionSection {
         if (!server) return false;
 
         const prevKey = this._serverKey(server);
+        const wasEnabled = server.enabled !== false;
 
-        if (mcpServerName) server.name = mcpServerName.value || '';
-        if (mcpServerUrl) server.url = (mcpServerUrl.value || '').trim();
-        if (mcpTransport)
-            server.transport = inferMcpTransport(mcpTransport.value || 'sse', server.url);
         if (mcpHeaders) {
             try {
                 server.headers = parseMcpHeadersText(mcpHeaders.value);
-                this.setMcpTestStatus('');
+                if (mcpHeaders.getAttribute('aria-invalid') === 'true') {
+                    mcpHeaders.removeAttribute('aria-invalid');
+                    this.setMcpTestStatus('');
+                }
             } catch (error) {
+                mcpHeaders.setAttribute('aria-invalid', 'true');
                 this.setMcpTestStatus(error.message || t('mcpConnectionFailed'), true);
                 return false;
             }
         }
+        if (mcpServerName) server.name = mcpServerName.value || '';
+        if (mcpServerUrl) server.url = (mcpServerUrl.value || '').trim();
+        if (mcpTransport)
+            server.transport = inferMcpTransport(mcpTransport.value || 'sse', server.url);
         if (mcpServerEnabled) server.enabled = mcpServerEnabled.checked === true;
         if (mcpToolMode) server.toolMode = mcpToolMode.value === 'selected' ? 'selected' : 'all';
 
@@ -302,10 +301,12 @@ export class ConnectionSection {
         // transport so it stops consuming the connection / streaming in the
         // background.
         const nextKey = this._serverKey(server);
-        const becameDisabled = server.enabled === false;
+        const becameDisabled = wasEnabled && server.enabled === false;
         if (prevKey !== nextKey || becameDisabled) {
+            this.setMcpTestStatus('');
             this.disconnectMcpServer(server.id);
             this.mcpToolsCache.delete(server.id);
+            this._renderToolsUI();
         }
         return true;
     }
@@ -343,10 +344,14 @@ export class ConnectionSection {
         const transport = inferMcpTransport(server.transport || 'sse', server.url || '');
         server.transport = transport;
         if (mcpTransport) mcpTransport.value = transport;
-        if (mcpServerUrl) mcpServerUrl.value = server.url || '';
-        if (mcpServerUrl)
-            mcpServerUrl.placeholder = this._getDefaultUrlForTransport(server.transport || 'sse');
-        if (mcpHeaders) mcpHeaders.value = formatMcpHeaders(server.headers);
+        if (mcpServerUrl) {
+            mcpServerUrl.value = server.url || '';
+            mcpServerUrl.placeholder = getDefaultMcpUrlForTransport(transport);
+        }
+        if (mcpHeaders) {
+            mcpHeaders.value = formatMcpHeaders(server.headers);
+            mcpHeaders.removeAttribute('aria-invalid');
+        }
         if (mcpServerEnabled) mcpServerEnabled.checked = server.enabled !== false;
         if (mcpToolMode) mcpToolMode.value = server.toolMode === 'selected' ? 'selected' : 'all';
 
@@ -377,36 +382,27 @@ export class ConnectionSection {
         if (active) mcpServerSelect.value = active.id;
     }
 
-    setMcpTestStatus(text, isError = false) {
+    setMcpTestStatus(text, isError = false, requestId = null) {
+        this.mcpRequestId = requestId;
         const { mcpTestStatus } = this.elements;
         if (!mcpTestStatus) return;
         mcpTestStatus.textContent = text || '';
         mcpTestStatus.classList.toggle('is-error', isError);
-        const isLoading =
-            !!text &&
-            !isError &&
-            (text === t('mcpTestingConnection') || text === t('mcpFetchingTools'));
-        mcpTestStatus.classList.toggle('is-loading', isLoading);
+        mcpTestStatus.classList.toggle('is-loading', Boolean(requestId));
     }
 
-    setProviderModelListStatus(text, isError = false, provider = this.activeProvider) {
-        setProviderModelListStatus(this, text, isError, provider);
-    }
-
-    setProviderModelList(provider, models) {
-        setProviderModelList(this, provider, models);
+    matchesMcpRequest(result) {
+        return Boolean(
+            this.mcpRequestId &&
+            result?.requestId === this.mcpRequestId &&
+            result.serverId === this.mcpActiveServerId
+        );
     }
 
     _serverKey(server) {
         const transport = (server.transport || 'sse').toLowerCase();
         const url = (server.url || '').trim();
-        const headers = normalizeMcpHeaders(server.headers);
-        const headersKey = Object.keys(headers)
-            .sort((leftHeaderName, rightHeaderName) =>
-                leftHeaderName.localeCompare(rightHeaderName)
-            )
-            .map((key) => `${key}:${headers[key]}`)
-            .join('\n');
+        const headersKey = stableMcpHeadersKey(server.headers);
         return `${transport}:${url}:${headersKey}`;
     }
 
@@ -417,15 +413,19 @@ export class ConnectionSection {
         return Array.isArray(entry.tools) ? entry.tools : null;
     }
 
-    setMcpToolsList(serverId, transport, url, tools, requestKey = null) {
-        const id = serverId || (this._getActiveServer() ? this._getActiveServer().id : null);
-        if (!id) return;
-
-        this.mcpToolsCache.set(id, {
-            key: requestKey || `${(transport || 'sse').toLowerCase()}:${(url || '').trim()}:`,
+    setMcpToolsList(serverId, transport, url, tools) {
+        const server = this._getActiveServer();
+        if (
+            !server ||
+            server.id !== serverId ||
+            server.transport !== transport ||
+            server.url !== url
+        )
+            return this._renderToolsUI();
+        this.mcpToolsCache.set(server.id, {
+            key: this._serverKey(server),
             tools: Array.isArray(tools) ? tools : [],
         });
-
         this.setMcpTestStatus('');
         this._renderToolsUI();
     }

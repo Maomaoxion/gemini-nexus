@@ -12,14 +12,12 @@ vi.setConfig({ testTimeout: 30000 });
 
 describe('project code hygiene', () => {
     it('does not export helpers that are only used inside their own module', async () => {
-        const webModels = await readProjectFile('shared/models/web_models.js');
         const officialFunctionResponse = await readProjectFile(
             'background/handlers/session/official_function_response.js'
         );
         const uiAsync = await readProjectFile('background/handlers/ui_async.js');
         const packageExtension = await readProjectFile('scripts/package-extension.mjs');
 
-        expect(webModels).not.toMatch(/export function normalizeWebModel\s*\(/);
         expect(officialFunctionResponse).not.toMatch(
             /export function createOfficialFunctionResponsePart\s*\(/
         );
@@ -114,10 +112,9 @@ describe('project code hygiene', () => {
         const toolbarUi = await readProjectFile('content/toolbar/ui/toolbar_ui.js');
         const controller = await readProjectFile('content/toolbar/controller.js');
 
-        expect(toolbarUi).not.toContain('toolbarDragController');
-        // streamHandler stays local (init-only). selectionObserver is retained
-        // on `this` so destroy() can disconnect document-level listeners.
-        expect(controller).not.toMatch(/\bthis\.streamHandler\s*=/);
+        expect(toolbarUi).toMatch(/this\.toolbarDragController\?\.reset\?\.\(\)/);
+        // Both retained listeners must be disconnected on toolbar teardown.
+        expect(controller).toMatch(/\bthis\.streamHandler\.destroy\(\)/);
         expect(controller).toMatch(/\bthis\.selectionObserver\s*=/);
         expect(controller).toMatch(/selectionObserver\.disconnect/);
     });

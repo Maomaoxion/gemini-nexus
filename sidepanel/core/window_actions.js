@@ -7,20 +7,8 @@ import {
     buildHistoryExportPayload,
     buildSettingsExportPayload,
 } from '../../shared/data_management/index.js';
-import {
-    CUSTOM_SELECTION_TOOLS_STORAGE_KEY,
-    normalizeCustomSelectionTools,
-} from '../../shared/settings/selection_tools.js';
-import { normalizeShortcutDefaults } from '../../shared/config/constants.js';
-import {
-    normalizeAccountIndicesSetting,
-    normalizeBlacklistSetting,
-    normalizeLanguageSetting,
-    normalizeSidebarBehaviorSetting,
-    normalizeSidePanelScopeSetting,
-    normalizeThemeSetting,
-    normalizeToggleEnabled,
-} from '../../shared/settings/save_normalize.js';
+import { createSettingsStorageUpdate } from '../../shared/settings/save_normalize.js';
+import { normalizeContextWindowTokens } from '../../shared/models/context_window.js';
 import { normalizeWebThinkingLevel } from '../../shared/models/web_thinking.js';
 import { publishHostContext } from './host_context.js';
 import {
@@ -34,12 +22,39 @@ import {
     restoreTextSelectionBlacklist,
 } from './preferences.js';
 
+import { saveSettingsForm } from './bridge_storage.js';
+
+function hasOwn(object, key) {
+    return Boolean(object) && typeof object === 'object' && Object.hasOwn(object, key);
+}
+
+function hasContextWindowSettings(payload) {
+    return hasOwn(payload, 'windowAuto') || hasOwn(payload, 'windowTokens');
+}
+
+function createContextWindowUpdate(payload) {
+    return {
+        geminiContextWindowAuto: payload?.windowAuto !== false,
+        geminiContextWindowTokens: normalizeContextWindowTokens(payload?.windowTokens, 0),
+    };
+}
+
+function saveStorageUpdate(bridge, update) {
+    const entries = Object.entries(update);
+    if (entries.length > 1 && typeof bridge.state.saveMany === 'function') {
+        bridge.state.saveMany(update);
+        return;
+    }
+    for (const [key, value] of entries) bridge.state.save(key, value);
+}
+
 const WINDOW_MESSAGE_HANDLERS = {
+    SAVE_SETTINGS_FORM: saveSettingsForm,
     UI_READY(payload, bridge) {
         bridge.state.markUiReady();
         // Drafts are hydrated before the tab context lands; the sandbox keeps
         // whichever restore arrives last, so a slow storage read cannot lose them.
-        bridge.restoreSidePanelInputDrafts();
+        bridge.restoreSidePanelInputDrafts?.();
         publishHostContext(bridge.frame, () => bridge.isRunningInTab());
     },
     OPEN_FULL_PAGE(payload, bridge) {
@@ -52,7 +67,7 @@ const WINDOW_MESSAGE_HANDLERS = {
         bridge.openExternalUrl(payload);
     },
     REQUEST_SCREEN_CAPTURE(payload, bridge) {
-        bridge.requestScreenCapture();
+        bridge.requestScreenCapture(payload?.requestId);
     },
     FORWARD_TO_BACKGROUND(payload, bridge) {
         bridge.forwardToBackground(payload);
@@ -116,10 +131,7 @@ const WINDOW_MESSAGE_HANDLERS = {
         bridge.saveSessionsSafely(payload);
     },
     SAVE_GROUPS(payload, bridge) {
-        bridge.state.save('geminiGroups', Array.isArray(payload) ? payload : []);
-    },
-    SAVE_SHORTCUTS(payload, bridge) {
-        bridge.state.save('geminiShortcuts', normalizeShortcutDefaults(payload));
+        bridge.saveGroupSafely(payload);
     },
     SAVE_MODEL(payload, bridge) {
         bridge.saveSelectedModel(payload);
@@ -130,44 +142,8 @@ const WINDOW_MESSAGE_HANDLERS = {
     SAVE_WEB_THINKING_LEVEL(payload, bridge) {
         bridge.state.save('geminiWebThinkingLevel', normalizeWebThinkingLevel(payload));
     },
-    SAVE_THEME(payload, bridge) {
-        bridge.state.save('geminiTheme', normalizeThemeSetting(payload));
-    },
-    SAVE_LANGUAGE(payload, bridge) {
-        bridge.state.save('geminiLanguage', normalizeLanguageSetting(payload));
-    },
-    SAVE_TEXT_SELECTION(payload, bridge) {
-        bridge.state.save('geminiTextSelectionEnabled', normalizeToggleEnabled(payload));
-    },
-    SAVE_TEXT_SELECTION_BLACKLIST(payload, bridge) {
-        bridge.state.save('geminiTextSelectionBlacklist', normalizeBlacklistSetting(payload));
-    },
-    SAVE_CUSTOM_SELECTION_TOOLS(payload, bridge) {
-        bridge.state.save(
-            CUSTOM_SELECTION_TOOLS_STORAGE_KEY,
-            normalizeCustomSelectionTools(payload)
-        );
-    },
-    SAVE_IMAGE_TOOLS(payload, bridge) {
-        bridge.state.save('geminiImageToolsEnabled', normalizeToggleEnabled(payload));
-    },
-    SAVE_IMAGE_TOOLS_BLACKLIST(payload, bridge) {
-        bridge.state.save('geminiImageToolsBlacklist', normalizeBlacklistSetting(payload));
-    },
-    SAVE_GENERATED_IMAGE_WATERMARK_REMOVAL(payload, bridge) {
-        bridge.state.save(
-            'geminiGeneratedImageWatermarkRemovalEnabled',
-            normalizeToggleEnabled(payload)
-        );
-    },
-    SAVE_SIDEBAR_BEHAVIOR(payload, bridge) {
-        bridge.state.save('geminiSidebarBehavior', normalizeSidebarBehaviorSetting(payload));
-    },
     SAVE_SIDEBAR_EXPANDED(payload, bridge) {
         bridge.saveSidebarExpanded(payload);
-    },
-    SAVE_SIDE_PANEL_SCOPE(payload, bridge) {
-        bridge.state.save('geminiSidePanelScope', normalizeSidePanelScopeSetting(payload));
     },
     SAVE_SIDE_PANEL_SESSION_BINDING(payload, bridge) {
         bridge.saveSidePanelSessionBinding(payload);
@@ -175,14 +151,23 @@ const WINDOW_MESSAGE_HANDLERS = {
     SAVE_SIDE_PANEL_INPUT_DRAFT(payload, bridge) {
         bridge.saveSidePanelInputDraft(payload);
     },
-    SAVE_ACCOUNT_INDICES(payload, bridge) {
-        bridge.state.save('geminiAccountIndices', normalizeAccountIndicesSetting(payload));
-    },
     SAVE_CONTEXT_SETTINGS(payload, bridge) {
-        bridge.saveContextSettings(payload);
+        if (hasContextWindowSettings(payload) && typeof bridge.saveContextSettings === 'function') {
+            bridge.saveContextSettings(payload);
+            return;
+        }
+        const update = hasContextWindowSettings(payload)
+            ? createContextWindowUpdate(payload)
+            : createSettingsStorageUpdate('SAVE_CONTEXT_SETTINGS', payload);
+        if (update) saveStorageUpdate(bridge, update);
     },
     SAVE_CONNECTION_SETTINGS(payload, bridge) {
-        bridge.saveConnectionSettings(payload);
+        if (typeof bridge.saveConnectionSettings === 'function') {
+            bridge.saveConnectionSettings(payload);
+            return;
+        }
+        const update = createSettingsStorageUpdate('SAVE_CONNECTION_SETTINGS', payload);
+        if (update) saveStorageUpdate(bridge, update);
     },
 };
 
@@ -215,6 +200,11 @@ function exportStorageData(bridge, storageKeys, kind, buildPayload) {
 }
 
 export function handleWindowMessageAction(action, payload, bridge) {
-    const handler = WINDOW_MESSAGE_HANDLERS[action];
-    if (handler) handler(payload, bridge);
+    if (Object.hasOwn(WINDOW_MESSAGE_HANDLERS, action)) {
+        WINDOW_MESSAGE_HANDLERS[action](payload, bridge);
+        return;
+    }
+    const update = createSettingsStorageUpdate(action, payload);
+    if (!update) return;
+    saveStorageUpdate(bridge, update);
 }

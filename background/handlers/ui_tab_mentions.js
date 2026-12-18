@@ -5,7 +5,14 @@ export function handleGetMentionTabs(context, request, sender, sendResponse) {
     respondWithUiTask(
         sendResponse,
         async () => {
-            const tab = await getRequestTab(context, request, sender);
+            let tab = await getRequestTab(context, request, sender);
+            if (!tab) {
+                const [activeTab] = await chrome.tabs.query({
+                    active: true,
+                    lastFocusedWindow: true,
+                });
+                tab = activeTab || null;
+            }
             const tabs = Number.isInteger(tab?.windowId)
                 ? await chrome.tabs.query({ windowId: tab.windowId })
                 : await chrome.tabs.query({ lastFocusedWindow: true });

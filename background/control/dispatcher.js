@@ -3,8 +3,6 @@
  * Decouples logic from the main ControlManager.
  */
 import { formatInlinePageSnapshot } from './snapshot/marker.js';
-import { CONTROL_TOOL_SCHEMAS } from '../tools/tool_schemas.js';
-import { toolNameSet } from '../tools/tool_names.js';
 
 export class ToolDispatcher {
     static DEBUGGER_OPTIONAL_TOOL_NAMES = new Set([
@@ -17,10 +15,6 @@ export class ToolDispatcher {
         'list_downloads',
         'wait_for_download',
     ]);
-
-    // Tool names come from the control schema list; TOOL_METHOD_MAP below still
-    // decides which action implements each one.
-    static LOCAL_TOOL_NAMES = toolNameSet(CONTROL_TOOL_SCHEMAS);
 
     static SNAPSHOT_OPTIONAL_TOOL_NAMES = new Set([
         'click',
@@ -74,6 +68,8 @@ export class ToolDispatcher {
         run_steps: { method: 'runSteps' },
     };
 
+    static LOCAL_TOOL_NAMES = new Set(Object.keys(ToolDispatcher.TOOL_METHOD_MAP));
+
     static isLocalTool(name) {
         return ToolDispatcher.LOCAL_TOOL_NAMES.has(name);
     }
@@ -96,7 +92,7 @@ export class ToolDispatcher {
      * @param {{ beforeAction?: Function, afterAction?: Function }} [hooks]
      *   Optional lifecycle hooks (used for new-tab follow after click).
      *   beforeAction(name, args) → pre state
-     *   afterAction(name, args, result, pre) → result (string or {output,_meta})
+     *   afterAction(name, args, result, pre, options) → result (string or {output,_meta})
      */
     constructor(actions, snapshotManager, connection = null, hooks = {}) {
         this.actions = actions;
@@ -144,7 +140,10 @@ export class ToolDispatcher {
         return `${result}${formatInlinePageSnapshot(snapshot)}`;
     }
 
-    async dispatch(name, args) {
+    async dispatch(name, args, options = {}) {
+        const { isCancelled } = options;
+        const cancelled = 'Error: Browser action cancelled.';
+        if (isCancelled?.()) return cancelled;
         let result;
         const entry = ToolDispatcher.TOOL_METHOD_MAP[name];
 
@@ -153,21 +152,26 @@ export class ToolDispatcher {
                 ? await this.hooks.beforeAction(name, args)
                 : null;
 
+        if (isCancelled?.()) return cancelled;
         if (entry?.snapshot) {
             result = await this.snapshotManager.takeSnapshot(args);
+        } else if (name === 'run_steps' && isCancelled) {
+            result = await this.actions.runSteps(args, options);
         } else if (entry?.method) {
             result = await this.actions[entry.method](args);
         } else {
             return `Error: Unknown tool '${name}'`;
         }
 
+        if (isCancelled?.()) return cancelled;
         // Follow new tabs / enrich notes BEFORE snapshot so includeSnapshot
         // reflects the tab we actually control after a target=_blank click.
         if (typeof this.hooks.afterAction === 'function') {
-            result = await this.hooks.afterAction(name, args, result, pre);
+            result = await this.hooks.afterAction(name, args, result, pre, options);
         }
 
+        if (isCancelled?.()) return cancelled;
         result = await this.maybeAppendSnapshot(name, args, result);
-        return this.maybeAppendDialogHint(name, result);
+        return isCancelled?.() ? cancelled : this.maybeAppendDialogHint(name, result);
     }
 }

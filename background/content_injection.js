@@ -30,11 +30,12 @@ function isRestrictedTargetError(error) {
 }
 
 function hasGeminiNexusContentScript() {
-    return Boolean(
-        window.GeminiNexusContentReady === true ||
-        window.GeminiMessageRouter ||
-        document.getElementById('gemini-nexus-toolbar-host')
-    );
+    // Reloading the extension can leave the old toolbar in the shared page DOM.
+    try {
+        return window.GeminiNexusContentReady === true && Boolean(chrome.runtime?.id);
+    } catch {
+        return false;
+    }
 }
 
 function hasGeminiNexusWatermarkPageScript() {

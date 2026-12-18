@@ -12,10 +12,12 @@ describe('chat template', () => {
         expect(empty).toBeTruthy();
         expect(empty.previousElementSibling.id).toBe('chat-history');
         expect(empty.querySelector('[data-i18n="chatEmptyTitle"]')).toBeTruthy();
-        expect(empty.querySelector('[data-i18n="chatEmptyHint"]')).toBeTruthy();
-        expect(empty.querySelector('.chat-empty-logo')).toBeTruthy();
-        expect(empty.querySelectorAll('.chat-empty-tips li')).toHaveLength(3);
+        expect(
+            empty.querySelector('.nexus-landscape')?.closest('[aria-hidden="true"]')
+        ).toBeTruthy();
+        expect(empty.querySelectorAll('.chat-empty-tips li')).toHaveLength(5);
         expect(empty.querySelector('[data-i18n="chatEmptyTip1"]')).toBeTruthy();
+        expect(empty.querySelector('[data-empty-action="github-star"]')).toBeNull();
     });
 
     it('exposes empty-state actions to assistive tech', () => {
@@ -31,18 +33,23 @@ describe('chat template', () => {
         document.body.innerHTML = ChatTemplate;
 
         const tips = [...document.querySelectorAll('.chat-empty-tip')];
-        expect(tips).toHaveLength(3);
+        expect(tips).toHaveLength(5);
         for (const tip of tips) {
             expect(tip.querySelector('.chat-empty-tip-icon')).toBeTruthy();
             expect(tip.querySelector('.chat-empty-tip-text')).toBeTruthy();
         }
     });
 
-    it('renders the logo tile at its styled size', () => {
+    it('offers distinct quick actions and keeps the project link separate', () => {
         document.body.innerHTML = ChatTemplate;
-
-        const img = document.querySelector('.chat-empty-logo');
-        expect(img?.getAttribute('width')).toBe('48');
-        expect(img?.getAttribute('height')).toBe('48');
+        const actions = [...document.querySelectorAll('.chat-empty-tips [data-empty-action]')];
+        expect(actions.map((button) => button.dataset.emptyAction)).toEqual([
+            'mention-tab',
+            'page-context',
+            'upload',
+            'capture',
+            'browser-control',
+        ]);
+        expect(document.querySelectorAll('#chat-empty button')).toHaveLength(actions.length);
     });
 });

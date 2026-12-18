@@ -7,12 +7,10 @@ import {
     normalizeUserAttachments,
 } from '../../shared/attachments/index.js';
 import { debugLog } from '../../shared/logging/debug.js';
-import { assertResponseOk } from './openai_response_extractors.js';
-import { readSseJson } from './sse.js';
+import { fetchApiStream, readApiStream } from './sse.js';
 import { assertNonEmptyResponse, throwIfTruncated } from './shared/finish_reason.js';
 import { normalizeBaseUrl } from './shared/urls.js';
 import { normalizeOfficialModelId } from '../../shared/models/aliases.js';
-import { fetchWithHeadersTimeout } from './shared/fetch_timeout.js';
 
 function extractGroundingSources(groundingMetadata) {
     if (!groundingMetadata || !Array.isArray(groundingMetadata.groundingChunks)) {
@@ -90,11 +88,18 @@ function normalizeFunctionCall(part, partIndex) {
 }
 
 function addAttachmentParts(parts, attachments) {
+    const embedded = parts.filter((part) => part.inlineData);
     normalizeUserAttachments(attachments).forEach((attachment) => {
         const inlineData = attachmentToInlineData(attachment);
-        if (inlineData) {
-            parts.push({ inlineData });
-        }
+        if (!inlineData) return;
+        // A native response may already contain the screenshot as a sibling part.
+        const index = embedded.findIndex(
+            (part) =>
+                part.inlineData.mimeType === inlineData.mimeType &&
+                part.inlineData.data === inlineData.data
+        );
+        if (index >= 0) embedded.splice(index, 1);
+        else parts.push({ inlineData });
     });
 }
 
@@ -255,9 +260,9 @@ export async function sendOfficialMessage(
     }
 
     const currentParts = cloneOfficialParts(config?.officialUserParts);
-    if (currentParts.length === 0 && prompt) currentParts.push({ text: prompt });
-
-    if (currentParts.length === 0 && files && files.length > 0) {
+    const usePrompt = currentParts.length === 0;
+    if (usePrompt && prompt) currentParts.push({ text: prompt });
+    if (files?.length && (usePrompt || currentParts.some((part) => part.functionResponse))) {
         addAttachmentParts(currentParts, files);
     }
 
@@ -286,16 +291,17 @@ export async function sendOfficialMessage(
         payload.tools = tools;
     }
 
-    // Apply Thinking Config if requested or user has configured it level
-    // Specifically enable thinking for "Thinking" model variant
     if (thinkingLevel) {
-        payload.generationConfig.thinkingConfig = {
-            includeThoughts: true, // Ensure thoughts are returned in response
-        };
+        // Gemini 4 chat models reject minimal. Keep the saved level for Flash-Lite.
+        const needsLow =
+            thinkingLevel === 'minimal' &&
+            /^gemini-4-(hydrogen|neon|carbon|argon)$/.test(targetModel);
+        const thinkingConfig = { includeThoughts: true };
         // "auto" keeps the API's default budget instead of pinning a level.
         if (String(thinkingLevel).toLowerCase() !== 'auto') {
-            payload.generationConfig.thinkingConfig.thinkingLevel = thinkingLevel;
+            thinkingConfig.thinkingLevel = needsLow ? 'low' : thinkingLevel;
         }
+        payload.generationConfig.thinkingConfig = thinkingConfig;
     }
 
     if (systemInstruction) {
@@ -304,41 +310,37 @@ export async function sendOfficialMessage(
         };
     }
 
-    const response = await fetchWithHeadersTimeout(url, {
+    const response = await fetchApiStream(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
         signal,
     });
 
-    await assertResponseOk(response);
-
     let fullText = '';
     let fullThoughts = '';
     let finalThoughtSignature = null;
     let finishReason = null;
-    let blockReason = null;
     const modelParts = [];
     const functionCalls = [];
     const sources = [];
     const seenSourceUrls = new Set();
 
-    await readSseJson(
+    await readApiStream(
         response,
         (streamEvent) => {
-            // A blocked prompt comes back as a 200 body without candidates.
-            if (streamEvent.promptFeedback?.blockReason) {
-                blockReason = streamEvent.promptFeedback.blockReason;
+            const feedback = streamEvent.promptFeedback;
+            if (feedback?.blockReason && feedback.blockReason !== 'BLOCK_REASON_UNSPECIFIED') {
+                throw new Error(
+                    `Prompt blocked: ${feedback.blockReasonMessage || feedback.blockReason}`
+                );
             }
-
             const candidate =
                 streamEvent.candidates && streamEvent.candidates[0]
                     ? streamEvent.candidates[0]
                     : null;
 
-            if (candidate?.finishReason) {
-                finishReason = finishReason || candidate.finishReason;
-            }
+            if (candidate?.finishReason) finishReason = candidate.finishReason;
 
             if (candidate && candidate.groundingMetadata) {
                 extractGroundingSources(candidate.groundingMetadata).forEach((source) => {
@@ -377,12 +379,8 @@ export async function sendOfficialMessage(
     });
 
     throwIfTruncated(finishReason);
-
-    if (blockReason) {
-        throw new Error(`Response blocked: the request was rejected (${blockReason}).`);
-    }
-    // Native function calls are a valid reply without text (browser control).
-    if (dedupedFunctionCalls.length === 0) {
+    // Native function calls and inline images are valid replies without text.
+    if (!dedupedFunctionCalls.length && !modelParts.some((part) => part.inlineData)) {
         assertNonEmptyResponse(fullText, fullThoughts);
     }
 
